@@ -1,198 +1,237 @@
 // ==UserScript==
-// @name             收看SMGTV电视节目
-// @namespace        http://tampermonkey.net/
-// @version          0.19
-// @description      打开网页即可收看SMGTV，并解除试看倒计时与切页暂停等限制（Safari/Stay 兼容 + 多路径 Vue 探测 + 回放功能 + 进度条拖动 + token自举）
-// @author           https://github.com/Nolan180940
+// @name             看东方直播解锁（SMG TV）
+// @namespace        https://github.com/jolin1314joker/SMG_TV
+// @version          1.0.1-smg.1
+// @description      解除 live.kankanews.com 的网页观看限制：直播直连、节目回看、自动续期、CDN 403 自愈。不依赖站点打包模块号，站点改版后仍可用。
+// @author           https://github.com/jolin1314joker
 // @match            https://live.kankanews.com/*
-// @match            https://m.kankanews.com/*
 // @match            http://live.kankanews.com/*
-// @match            http://m.kankanews.com/*
 // @icon             https://live.kankanews.com/favicon.ico
 // @grant            none
-// @run-at           document-body
+// @run-at           document-start
+// @compatible       chrome
+// @compatible       edge
+// @compatible       firefox
 // @compatible       safari
-// @compatible       stay
 // ==/UserScript==
 
-(function() {
-    "use strict";
+(function () {
+    'use strict';
 
-    console.log("[SMGTV] ========== v0.19 ==========");
-    console.log("[SMGTV] URL:", location.href);
+    /* =========================================================================
+     * 0. 配置
+     * ====================================================================== */
 
-    // ===== 0. Mobile handling =====
-    // The server detects mobile UA and redirects live.kankanews.com → m.kankanews.com,
-    // but corrupts the URL: /huikan?id=10 → /huikan/10 (404).
-    // We can't redirect back without causing an infinite loop (server → m → live → server → ...).
-    // Solution: use history.replaceState to fix the URL in-place, then continue.
-    if (location.hostname === "m.kankanews.com") {
-        // Fix /huikan/10 → /huikan?id=10 in-place (no page reload)
-        var m = location.pathname.match(/^\/huikan\/(\d+)$/);
-        if (m) {
-            var fixed = "/huikan?id=" + m[1];
-            history.replaceState(null, "", fixed);
-            console.log("[SMGTV] Fixed broken mobile URL in-place:", fixed);
-        }
-    }
-    console.log("[SMGTV] UA:", navigator.userAgent);
+    var SMG_VERSION = '1.0.1-smg.1';
+    var SMG_API_ORIGIN = 'https://kapi.kankanews.com';
+    // 站点签名密钥与频道地址的 RSA 公钥。两者都是服务端与网页共享的常量，
+    // 不随前端打包模块号变化；只有服务端主动轮换时才需要更新。
+    var SMG_API_SECRET = '28c8edde3d61a0411511d3b1866f0636';
+    var SMG_PUBKEY = '-----BEGIN PUBLIC KEY-----\n' +
+        'MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDP5hzPUW5RFeE2xBT1ERB3hHZI\n' +
+        'Votn/qatWhgc1eZof09qKjElFN6Nma461ZAwGpX4aezKP8Adh4WJj4u2O54xCXDt\n' +
+        'wzKRqZO2oNZkuNmF2Va8kLgiEQAAcxYc8JgTN+uQQNpsep4n/o1sArTJooZIF17E\n' +
+        'tSqSgXDcJ7yDj5rc7wIDAQAB\n' +
+        '-----END PUBLIC KEY-----';
+    // CDN 只认版本声明 >= 2.45.0 的流 token；实际上限跟随站点自身构建版本。
+    var SMG_MIN_API_VERSION = '2.45.0';
+    var SMG_TOKEN_REFRESH_MARGIN = 120 * 1000;   // 提前 2 分钟续期
+    var SMG_TICK = 15000;                        // 播放看门狗周期
+    var SMG_SCAN_DAYS = 3;                       // 取地址失败时回退扫描的排期天数
+    var SMG_SCAN_MAX_PER_DAY = 6;                // 每天排期最多入队的候选节目数
+    // —— 节流配置（2026-11 实测：短时间高频取地址会让接口整组扣住地址字段，
+    //    比 WAF 拉黑更早出现，属于应用层软风控）——
+    var SMG_API_MIN_INTERVAL = 700;              // 相邻 API 请求最小间隔(ms)
+    var SMG_API_JITTER = 600;                    // 间隔抖动上限(ms)
+    var SMG_API_BUDGET = 10;                     // 滚动窗口内的 API 请求预算
+    var SMG_API_BUDGET_WINDOW = 60000;           // 预算窗口长度(ms)
+    var SMG_UUID_COOLDOWN = 10 * 60 * 1000;      // 设备 ID 轮换最小冷却(ms)
 
-    // ===== 1. CSS: hide copyright mask =====
-    var style = document.createElement("style");
-    style.textContent = ".image-mask{display:none!important}.video-tip{display:none!important}";
-    (document.head || document.documentElement).appendChild(style);
-    console.log("[SMGTV] CSS injected");
+    var _smgTokenCache = {};      // channelId -> 直播 token
+    var _smgTokenRequests = {};   // channelId -> [callback]
+    var _smgReplayCache = {};     // channelId:programId -> 回看地址
+    var _smgReplayRequests = {};  // channelId:programId -> [callback]
+    var _smgUuidRotations = 0;
+    var _smgApiVersion = '';
 
-    // ===== 2. Patch webpack module 560 (E.a URL decryption bypass) =====
-    // Module 560 exports E.a which RSA-decrypts live_address strings.
-    // Our plain shift URLs pass through E.a and get corrupted to empty string.
-    // Fix: monkey-patch E.a to passthrough plain HTTP URLs.
-    var _module560Patched = false;
-    function patchModule560() {
-        if (_module560Patched) return;
+    /* =========================================================================
+     * 1. 日志
+     * ====================================================================== */
+
+    var SMG_DEBUG = (function () {
         try {
-            // Capture __webpack_require__ via a injected chunk
-            window.webpackJsonp.push([[], {
-                '__smg_m560_probe': function(module, exports, __webpack_require__) {
-                    try {
-                        var mod560 = __webpack_require__(560);
-                        if (mod560 && typeof mod560.a === 'function') {
-                            var origEa = mod560.a;
-                            mod560.a = function(t) {
-                                // If input is a plain URL (starts with http), return as-is
-                                if (typeof t === 'string' && t.indexOf('http') === 0) {
-                                    console.log("[SMGTV] [Replay] E.a bypass — plain URL passthrough:", t.substring(0, 80));
-                                    return t;
-                                }
-                                // Otherwise, RSA-decrypt as normal
-                                return origEa.apply(this, arguments);
-                            };
-                            _module560Patched = true;
-                            console.log("[SMGTV] Module 560 (E.a) patched successfully");
-                        }
-                    } catch(e) {
-                        console.warn("[SMGTV] Module 560 patch failed:", e.message);
-                    }
-                }
-            }, ['__smg_m560_probe']]);
-        } catch(e) {
-            console.warn("[SMGTV] webpack chunk push failed:", e.message);
-        }
+            return localStorage.getItem('smg_debug') === '1' ||
+                /[?&]smg_debug=1/.test(location.search);
+        } catch (e) { return false; }
+    })();
+
+    function smgDebug() {
+        if (!SMG_DEBUG) return;
+        try { console.log.apply(console, ['[SMGTV]'].concat([].slice.call(arguments))); } catch (e) {}
     }
-    patchModule560();
-
-    // ===== 3. Intercept API responses =====
-
-    // --- XHR: re-patch Vue after API responses (can't reliably modify XHR response in-flight) ---
-    var origOpen = XMLHttpRequest.prototype.open;
-    XMLHttpRequest.prototype.open = function(method, url) {
-        var urlStr = String(url);
-        if (urlStr.indexOf("/content/pc/tv/") !== -1) {
-            var xhr = this;
-            xhr.addEventListener("readystatechange", function() {
-                if (xhr.readyState === 4 && xhr.status === 200) {
-                    console.log("[SMGTV] XHR response received for:", urlStr.substring(0, 80));
-                    // For program detail responses, re-patch with a slight delay
-                    // so shift_address gets injected before initPlayer reads it
-                    setTimeout(tryPatch, 30);
-                }
-            });
-        }
-        return origOpen.apply(this, arguments);
-    };
-
-    // --- fetch: re-patch Vue after API responses ---
-    var origFetch = window.fetch;
-    window.fetch = function(input, init) {
-        var urlStr = typeof input === "string" ? input : (input && input.url) || "";
-        if (urlStr.indexOf("/content/pc/tv/") !== -1) {
-            return origFetch.apply(this, arguments).then(function(resp) {
-                console.log("[SMGTV] fetch response received, re-patching Vue...");
-                setTimeout(tryPatch, 50);
-                return resp;
-            });
-        }
-        return origFetch.apply(this, arguments);
-    };
-
-    console.log("[SMGTV] API interceptors ready");
-
-    // ===== 4. Patch Vue component =====
-
-    // Helper: traverse Vue 2 $children tree to find component by name
-    function findComponent(root, name) {
-        if (!root) return null;
-        if (root.$options && root.$options.name === name) return root;
-        for (var i = 0; root.$children && i < root.$children.length; i++) {
-            var found = findComponent(root.$children[i], name);
-            if (found) return found;
-        }
-        return null;
+    function smgInfo() {
+        try { console.log.apply(console, ['[SMGTV]'].concat([].slice.call(arguments))); } catch (e) {}
+    }
+    function smgWarn() {
+        try { console.warn.apply(console, ['[SMGTV]'].concat([].slice.call(arguments))); } catch (e) {}
     }
 
-    // Helper: find HuikanIndex via multiple paths (Safari/Stay compatibility)
-    function findVue() {
-        // Path 1: Direct access via .huikan element (Tampermonkey standard)
-        var el = document.querySelector(".huikan");
-        if (el && el.__vue__ && typeof el.__vue__.initPlayer === "function") {
-            console.log("[SMGTV] Vue found via .huikan.__vue__");
-            return el.__vue__;
-        }
+    /* =========================================================================
+     * 2. 样式：隐藏版权遮罩 / 试看提示
+     * ====================================================================== */
 
-        // Path 2: From #__nuxt root, traverse $children (works in CDP/Puppeteer/Stay)
-        var root = document.querySelector("#__nuxt");
-        if (root && root.__vue__) {
-            var comp = findComponent(root.__vue__, "HuikanIndex");
-            if (comp && typeof comp.initPlayer === "function") {
-                console.log("[SMGTV] Vue found via #__nuxt traversal");
-                return comp;
-            }
-        }
+    var smgStyle = document.createElement('style');
+    smgStyle.textContent =
+        '.image-mask{display:none!important}' +
+        '.video-tip{display:none!important}' +
+        '.copyright-mask{display:none!important}';
 
-        // Path 3: Walk all elements looking for __vue__ with initPlayer (brute force)
-        var all = document.querySelectorAll("[class*=huikan], [id*=huikan], .live-player, .video-wrap");
-        for (var i = 0; i < all.length; i++) {
-            var v = all[i].__vue__;
-            if (v && typeof v.initPlayer === "function") {
-                console.log("[SMGTV] Vue found via element scan");
-                return v;
-            }
+    function smgInjectStyle() {
+        var root = document.head || document.documentElement;
+        if (!root) {
+            document.addEventListener('DOMContentLoaded', smgInjectStyle, { once: true });
+            return false;
         }
+        if (!smgStyle.parentNode) root.appendChild(smgStyle);
+        return true;
+    }
+    smgInjectStyle();
 
-        // Path 4: Check all top-level __vue__ instances on any element
-        var any = document.querySelectorAll("*");
-        for (var j = 0; j < any.length && j < 500; j++) {
-            var vw = any[j].__vue__;
-            if (vw && vw.$options && vw.$options.name === "HuikanIndex") {
-                console.log("[SMGTV] Vue found via global element scan");
-                return vw;
-            }
+    /* =========================================================================
+     * 3. 基础工具
+     * ====================================================================== */
+
+    function smgGet(obj, path) {
+        var cur = obj;
+        var parts = String(path).split('.');
+        for (var i = 0; i < parts.length; i++) {
+            if (cur == null) return undefined;
+            cur = cur[parts[i]];
         }
-
-        return null;
+        return cur;
     }
 
-    // ===== 4b. Token bootstrap (v0.18) =====
-    // 2026-09: server emptied live_address for ch10, so there is no live player
-    // URL to steal a token from. But the CDN does NOT verify whether a program
-    // is copyrighted — any valid token works with &startTime= for any timestamp.
-    // So we fetch program/detail for a program that still carries a
-    // shift_address (daily sports news, is_review=1), RSA-decrypt it with the
-    // page's own public key (same algorithm as webpack module 560/E.a), and use
-    // the resulting token for all shift URLs. Token is cached (~12h validity).
-    var SMG_PUBKEY = "-----BEGIN PUBLIC KEY-----\n" +
-        "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDP5hzPUW5RFeE2xBT1ERB3hHZI\n" +
-        "Votn/qatWhgc1eZof09qKjElFN6Nma461ZAwGpX4aezKP8Adh4WJj4u2O54xCXDt\n" +
-        "wzKRqZO2oNZkuNmF2Va8kLgiEQAAcxYc8JgTN+uQQNpsep4n/o1sArTJooZIF17E\n" +
-        "tSqSgXDcJ7yDj5rc7wIDAQAB\n" +
-        "-----END PUBLIC KEY-----";
-    var SMG_API_SECRET = "28c8edde3d61a0411511d3b1866f0636";
-    var SMG_API_VERSION = "2.42.23";
-    var SMG_DONOR_IDS = [2215494, 2215102, 2213967];
-    var SMG_DONOR_SCAN_DAYS = 7;
-    var _smgTokenCache = null;
+    function smgVersionParts(v) {
+        return String(v || '0').split('.').map(function (p) { return parseInt(p, 10) || 0; });
+    }
+    function smgVersionGte(a, b) {
+        var pa = smgVersionParts(a);
+        var pb = smgVersionParts(b);
+        for (var i = 0; i < 3; i++) {
+            if ((pa[i] || 0) > (pb[i] || 0)) return true;
+            if ((pa[i] || 0) < (pb[i] || 0)) return false;
+        }
+        return true;
+    }
 
-    function smgMd5(str) {
+    // 站点每次发版都会把版本号编译进 runtime.vX.Y.Z.js。跟着站点走，
+    // 就不会出现“脚本里写死 2.45.2、站点升到 2.50 后 CDN 全部 403”的问题。
+    function smgDetectAppVersion() {
+        try {
+            var nuxt = window.__NUXT__;
+            var candidates = [
+                smgGet(nuxt, 'app.version'),
+                smgGet(nuxt, 'version'),
+                smgGet(nuxt, 'config.version')
+            ];
+            for (var i = 0; i < candidates.length; i++) {
+                if (candidates[i] && /^\d+\.\d+\.\d+$/.test(candidates[i])) return candidates[i];
+            }
+            var scripts = document.querySelectorAll('script[src]');
+            for (var j = 0; j < scripts.length; j++) {
+                var m = String(scripts[j].src).match(/\.v(\d+\.\d+\.\d+)\.js/);
+                if (m) return m[1];
+            }
+            var html = document.documentElement ? document.documentElement.innerHTML : '';
+            var m2 = html.match(/\/_knews_nuxt\/js\/[^"']*?v(\d+\.\d+\.\d+)\.js/);
+            if (m2) return m2[1];
+        } catch (e) {}
+        return '';
+    }
+
+    function smgApiVersion(force) {
+        var override = '';
+        try { override = localStorage.getItem('smg_version') || ''; } catch (e) {}
+        if (/^\d+\.\d+\.\d+$/.test(override)) return override;
+        if (_smgApiVersion && !force) return _smgApiVersion;
+
+        var detected = smgDetectAppVersion();
+        if (detected && smgVersionGte(detected, SMG_MIN_API_VERSION)) {
+            _smgApiVersion = detected;
+        } else {
+            if (detected) {
+                smgWarn('站点版本 ' + detected + ' 低于 CDN 最低要求 ' + SMG_MIN_API_VERSION + '，按最低版本请求');
+            }
+            _smgApiVersion = SMG_MIN_API_VERSION;
+            // 版本没探到（document-start 阶段 DOM 还不全）时不写死，
+            // 下次调用重新探测，避免站点升级后一直用落后的版本号。
+            if (!detected) _smgApiVersion = '';
+        }
+        smgDebug('API version =', _smgApiVersion || SMG_MIN_API_VERSION, '(detected:', detected || 'none', ')');
+        return _smgApiVersion || SMG_MIN_API_VERSION;
+    }
+
+    /* =========================================================================
+     * 4. 设备 ID（M-Uuid）
+     * ====================================================================== */
+
+    function smgNewUuid() {
+        var alphabet = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-';
+        var bytes = new Uint8Array(21);
+        if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+            crypto.getRandomValues(bytes);
+        } else {
+            for (var i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+        }
+        var out = '';
+        for (var j = 0; j < bytes.length; j++) out += alphabet[bytes[j] % 64];
+        return out;
+    }
+
+    function smgEnsureUuid() {
+        try {
+            var uuid = localStorage.getItem('uuid');
+            if (!uuid) {
+                uuid = smgNewUuid();
+                localStorage.setItem('uuid', uuid);
+                smgInfo('生成设备 ID', uuid);
+            }
+            return uuid;
+        } catch (e) {
+            return '';
+        }
+    }
+
+    // 服务端按 M-Uuid 缓存流 token：某个 uuid 一旦拿过旧版本 token，之后
+    // 即使按新版本请求也会一直返回旧 token。换 uuid 是唯一解法。
+    // 但轮换本身是高权重动作（服务端会把"频繁换设备 ID"视为机器人特征），
+    // 所以加持久化冷却：10 分钟内只允许换一次，冷却期内放弃轮换而不是硬换。
+    function smgRotateUuid() {
+        try {
+            var last = Number(localStorage.getItem('smgtv_uuid_rotated_at')) || 0;
+            if (last && Date.now() - last < SMG_UUID_COOLDOWN) {
+                smgWarn('设备 ID 轮换冷却中，剩余 ' +
+                    Math.ceil((SMG_UUID_COOLDOWN - (Date.now() - last)) / 60000) + ' 分钟');
+                return '';
+            }
+            var uuid = smgNewUuid();
+            localStorage.setItem('uuid', uuid);
+            localStorage.setItem('smgtv_uuid_rotated_at', String(Date.now()));
+            _smgUuidRotations++;
+            smgWarn('轮换设备 ID（第 ' + _smgUuidRotations + ' 次）->', uuid);
+            Object.keys(_smgTokenCache).forEach(function (k) { delete _smgTokenCache[k]; });
+            Object.keys(_smgReplayCache).forEach(function (k) { delete _smgReplayCache[k]; });
+            return uuid;
+        } catch (e) {
+            return '';
+        }
+    }
+
+    /* =========================================================================
+     * 5. MD5（站点签名用：md5(md5(sortedQuery + secret))）
+     * ====================================================================== */
+
+    function smgMd5(input) {
         function rl(n, c) { return (n << c) | (n >>> (32 - c)); }
         function add(x, y) {
             var l = (x & 0xffff) + (y & 0xffff);
@@ -209,813 +248,1316 @@
         function ii(a, b, c, d, x, s, t) { return cmn(c ^ (b | (~d)), a, b, x, s, t); }
         function binl(s) {
             var b = [];
-            var m = (1 << 8) - 1;
-            for (var i = 0; i < s.length * 8; i += 8) b[i >> 5] |= (s.charCodeAt(i / 8) & m) << (i % 32);
+            var mask = (1 << 8) - 1;
+            for (var i = 0; i < s.length * 8; i += 8) {
+                b[i >> 5] |= (s.charCodeAt(i / 8) & mask) << (i % 32);
+            }
             return b;
         }
         function binl2hex(b) {
-            var h = "0123456789abcdef";
-            var s = "";
+            var hex = '0123456789abcdef';
+            var s = '';
             for (var i = 0; i < b.length * 4; i++) {
-                s += h.charAt((b[i >> 2] >> ((i % 4) * 8 + 4)) & 0xf) + h.charAt((b[i >> 2] >> ((i % 4) * 8)) & 0xf);
+                s += hex.charAt((b[i >> 2] >> ((i % 4) * 8 + 4)) & 0xf) +
+                    hex.charAt((b[i >> 2] >> ((i % 4) * 8)) & 0xf);
             }
             return s;
         }
-        str = unescape(encodeURIComponent(str));
+
+        var str = unescape(encodeURIComponent(String(input)));
         var x = binl(str);
         x[str.length >> 2] |= 0x80 << ((str.length % 4) << 3);
         x[(((str.length + 8) >> 6) << 4) + 14] = str.length * 8;
         var a = 1732584193, b = -271733879, c = -1732584194, d = 271733878;
         for (var i = 0; i < x.length; i += 16) {
             var oa = a, ob = b, oc = c, od = d;
-            a = ff(a, b, c, d, x[i], 7, -680876936); d = ff(d, a, b, c, x[i+1], 12, -389564586);
-            c = ff(c, d, a, b, x[i+2], 17, 606105819); b = ff(b, c, d, a, x[i+3], 22, -1044525330);
-            a = ff(a, b, c, d, x[i+4], 7, -176418897); d = ff(d, a, b, c, x[i+5], 12, 1200080426);
-            c = ff(c, d, a, b, x[i+6], 17, -1473231341); b = ff(b, c, d, a, x[i+7], 22, -45705983);
-            a = ff(a, b, c, d, x[i+8], 7, 1770035416); d = ff(d, a, b, c, x[i+9], 12, -1958414417);
-            c = ff(c, d, a, b, x[i+10], 17, -42063); b = ff(b, c, d, a, x[i+11], 22, -1990404162);
-            a = ff(a, b, c, d, x[i+12], 7, 1804603682); d = ff(d, a, b, c, x[i+13], 12, -40341101);
-            c = ff(c, d, a, b, x[i+14], 17, -1502002290); b = ff(b, c, d, a, x[i+15], 22, 1236535329);
-            a = gg(a, b, c, d, x[i+1], 5, -165796510); d = gg(d, a, b, c, x[i+6], 9, -1069501632);
-            c = gg(c, d, a, b, x[i+11], 14, 643717713); b = gg(b, c, d, a, x[i], 20, -373897302);
-            a = gg(a, b, c, d, x[i+5], 5, -701558691); d = gg(d, a, b, c, x[i+10], 9, 38016083);
-            c = gg(c, d, a, b, x[i+15], 14, -660478335); b = gg(b, c, d, a, x[i+4], 20, -405537848);
-            a = gg(a, b, c, d, x[i+9], 5, 568446438); d = gg(d, a, b, c, x[i+14], 9, -1019803690);
-            c = gg(c, d, a, b, x[i+3], 14, -187363961); b = gg(b, c, d, a, x[i+8], 20, 1163531501);
-            a = gg(a, b, c, d, x[i+13], 5, -1444681467); d = gg(d, a, b, c, x[i+2], 9, -51403784);
-            c = gg(c, d, a, b, x[i+7], 14, 1735328473); b = gg(b, c, d, a, x[i+12], 20, -1926607734);
-            a = hh(a, b, c, d, x[i+5], 4, -378558); d = hh(d, a, b, c, x[i+8], 11, -2022574463);
-            c = hh(c, d, a, b, x[i+11], 16, 1839030562); b = hh(b, c, d, a, x[i+14], 23, -35309556);
-            a = hh(a, b, c, d, x[i+1], 4, -1530992060); d = hh(d, a, b, c, x[i+4], 11, 1272893353);
-            c = hh(c, d, a, b, x[i+7], 16, -155497632); b = hh(b, c, d, a, x[i+10], 23, -1094730640);
-            a = hh(a, b, c, d, x[i+13], 4, 681279174); d = hh(d, a, b, c, x[i], 11, -358537222);
-            c = hh(c, d, a, b, x[i+3], 16, -722521979); b = hh(b, c, d, a, x[i+6], 23, 76029189);
-            a = hh(a, b, c, d, x[i+9], 4, -640364487); d = hh(d, a, b, c, x[i+12], 11, -421815835);
-            c = hh(c, d, a, b, x[i+15], 16, 530742520); b = hh(b, c, d, a, x[i+2], 23, -995338651);
-            a = ii(a, b, c, d, x[i], 6, -198630844); d = ii(d, a, b, c, x[i+7], 10, 1126891415);
-            c = ii(c, d, a, b, x[i+14], 15, -1416354905); b = ii(b, c, d, a, x[i+5], 21, -57434055);
-            a = ii(a, b, c, d, x[i+12], 6, 1700485571); d = ii(d, a, b, c, x[i+3], 10, -1894986606);
-            c = ii(c, d, a, b, x[i+10], 15, -1051523); b = ii(b, c, d, a, x[i+1], 21, -2054922799);
-            a = ii(a, b, c, d, x[i+8], 6, 1873313359); d = ii(d, a, b, c, x[i+15], 10, -30611744);
-            c = ii(c, d, a, b, x[i+6], 15, -1560198380); b = ii(b, c, d, a, x[i+13], 21, 1309151649);
-            a = ii(a, b, c, d, x[i+4], 6, -145523070); d = ii(d, a, b, c, x[i+11], 10, -1120210379);
-            c = ii(c, d, a, b, x[i+2], 15, 718787259); b = ii(b, c, d, a, x[i+9], 21, -343485551);
+            a = ff(a, b, c, d, x[i], 7, -680876936); d = ff(d, a, b, c, x[i + 1], 12, -389564586);
+            c = ff(c, d, a, b, x[i + 2], 17, 606105819); b = ff(b, c, d, a, x[i + 3], 22, -1044525330);
+            a = ff(a, b, c, d, x[i + 4], 7, -176418897); d = ff(d, a, b, c, x[i + 5], 12, 1200080426);
+            c = ff(c, d, a, b, x[i + 6], 17, -1473231341); b = ff(b, c, d, a, x[i + 7], 22, -45705983);
+            a = ff(a, b, c, d, x[i + 8], 7, 1770035416); d = ff(d, a, b, c, x[i + 9], 12, -1958414417);
+            c = ff(c, d, a, b, x[i + 10], 17, -42063); b = ff(b, c, d, a, x[i + 11], 22, -1990404162);
+            a = ff(a, b, c, d, x[i + 12], 7, 1804603682); d = ff(d, a, b, c, x[i + 13], 12, -40341101);
+            c = ff(c, d, a, b, x[i + 14], 17, -1502002290); b = ff(b, c, d, a, x[i + 15], 22, 1236535329);
+            a = gg(a, b, c, d, x[i + 1], 5, -165796510); d = gg(d, a, b, c, x[i + 6], 9, -1069501632);
+            c = gg(c, d, a, b, x[i + 11], 14, 643717713); b = gg(b, c, d, a, x[i], 20, -373897302);
+            a = gg(a, b, c, d, x[i + 5], 5, -701558691); d = gg(d, a, b, c, x[i + 10], 9, 38016083);
+            c = gg(c, d, a, b, x[i + 15], 14, -660478335); b = gg(b, c, d, a, x[i + 4], 20, -405537848);
+            a = gg(a, b, c, d, x[i + 9], 5, 568446438); d = gg(d, a, b, c, x[i + 14], 9, -1019803690);
+            c = gg(c, d, a, b, x[i + 3], 14, -187363961); b = gg(b, c, d, a, x[i + 8], 20, 1163531501);
+            a = gg(a, b, c, d, x[i + 13], 5, -1444681467); d = gg(d, a, b, c, x[i + 2], 9, -51403784);
+            c = gg(c, d, a, b, x[i + 7], 14, 1735328473); b = gg(b, c, d, a, x[i + 12], 20, -1926607734);
+            a = hh(a, b, c, d, x[i + 5], 4, -378558); d = hh(d, a, b, c, x[i + 8], 11, -2022574463);
+            c = hh(c, d, a, b, x[i + 11], 16, 1839030562); b = hh(b, c, d, a, x[i + 14], 23, -35309556);
+            a = hh(a, b, c, d, x[i + 1], 4, -1530992060); d = hh(d, a, b, c, x[i + 4], 11, 1272893353);
+            c = hh(c, d, a, b, x[i + 7], 16, -155497632); b = hh(b, c, d, a, x[i + 10], 23, -1094730640);
+            a = hh(a, b, c, d, x[i + 13], 4, 681279174); d = hh(d, a, b, c, x[i], 11, -358537222);
+            c = hh(c, d, a, b, x[i + 3], 16, -722521979); b = hh(b, c, d, a, x[i + 6], 23, 76029189);
+            a = hh(a, b, c, d, x[i + 9], 4, -640364487); d = hh(d, a, b, c, x[i + 12], 11, -421815835);
+            c = hh(c, d, a, b, x[i + 15], 16, 530742520); b = hh(b, c, d, a, x[i + 2], 23, -995338651);
+            a = ii(a, b, c, d, x[i], 6, -198630844); d = ii(d, a, b, c, x[i + 7], 10, 1126891415);
+            c = ii(c, d, a, b, x[i + 14], 15, -1416354905); b = ii(b, c, d, a, x[i + 5], 21, -57434055);
+            a = ii(a, b, c, d, x[i + 12], 6, 1700485571); d = ii(d, a, b, c, x[i + 3], 10, -1894986606);
+            c = ii(c, d, a, b, x[i + 10], 15, -1051523); b = ii(b, c, d, a, x[i + 1], 21, -2054922799);
+            a = ii(a, b, c, d, x[i + 8], 6, 1873313359); d = ii(d, a, b, c, x[i + 15], 10, -30611744);
+            c = ii(c, d, a, b, x[i + 6], 15, -1560198380); b = ii(b, c, d, a, x[i + 13], 21, 1309151649);
+            a = ii(a, b, c, d, x[i + 4], 6, -145523070); d = ii(d, a, b, c, x[i + 11], 10, -1120210379);
+            c = ii(c, d, a, b, x[i + 2], 15, 718787259); b = ii(b, c, d, a, x[i + 9], 21, -343485551);
             a = add(a, oa); b = add(b, ob); c = add(c, oc); d = add(d, od);
         }
         return binl2hex([a, b, c, d]);
     }
 
+    /* =========================================================================
+     * 6. RSA：站点下发的频道地址是 1024-bit 公钥加密的分块密文
+     *    这里用 BigInt 自己实现 PKCS#1 v1.5 解块，不再依赖页面的 JSEncrypt
+     *    全局变量，也不依赖任何 webpack 模块号。
+     * ====================================================================== */
+
+    var _smgRsaKey = null;
+
+    function smgRsaKey() {
+        if (_smgRsaKey) return _smgRsaKey;
+        var b64 = String(SMG_PUBKEY).replace(/-----[^-]+-----/g, '').replace(/\s+/g, '');
+        var bin = atob(b64);
+        var bytes = new Uint8Array(bin.length);
+        for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        var pos = 0;
+
+        // 读一个 DER TLV，返回 {tag, start, end}（start/end 为内容区间）
+        function readTlv() {
+            var tag = bytes[pos++];
+            var len = bytes[pos++];
+            if (len & 0x80) {
+                var count = len & 0x7f;
+                len = 0;
+                for (var k = 0; k < count; k++) len = (len << 8) | bytes[pos++];
+            }
+            var start = pos;
+            pos += len;
+            return { tag: tag, start: start, end: start + len };
+        }
+        function readBigInt(tlv) {
+            if (tlv.tag !== 0x02) throw new Error('RSA 公钥解析失败：期望 INTEGER');
+            var hex = '';
+            for (var j = tlv.start; j < tlv.end; j++) hex += ('0' + bytes[j].toString(16)).slice(-2);
+            return BigInt('0x' + hex);
+        }
+
+        // SubjectPublicKeyInfo:
+        //   SEQUENCE { SEQUENCE { OID, NULL }, BIT STRING { SEQUENCE { INTEGER n, INTEGER e } } }
+        var outer = readTlv();
+        if (outer.tag !== 0x30) throw new Error('RSA 公钥不是 DER 序列');
+        pos = outer.start;
+        var algorithm = readTlv();
+        if (algorithm.tag !== 0x30) throw new Error('RSA 公钥缺少算法标识');
+        var bitString = readTlv();
+        if (bitString.tag !== 0x03) throw new Error('RSA 公钥缺少 BIT STRING');
+        pos = bitString.start + 1;                     // 跳过 unused-bits 计数
+        var inner = readTlv();
+        if (inner.tag !== 0x30) throw new Error('RSA 公钥缺少 RSAPublicKey');
+        pos = inner.start;
+        var n = readBigInt(readTlv());
+        var e = readBigInt(readTlv());
+        // 块长从密钥推导，不再写死 128：服务端若升级到 2048-bit 密钥仍可解。
+        _smgRsaKey = { n: n, e: e, bytes: Math.ceil(n.toString(2).length / 8) };
+        return _smgRsaKey;
+    }
+
+    function smgModPow(base, exp, mod) {
+        var result = BigInt(1);
+        var b = base % mod;
+        var ee = exp;
+        while (ee > BigInt(0)) {
+            if (ee & BigInt(1)) result = (result * b) % mod;
+            b = (b * b) % mod;
+            ee >>= BigInt(1);
+        }
+        return result;
+    }
+
+    function smgUtf8(bytes) {
+        if (typeof TextDecoder === 'function') {
+            try { return new TextDecoder('utf-8').decode(bytes); } catch (e) {}
+        }
+        var out = '';
+        for (var i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i]);
+        try { return decodeURIComponent(escape(out)); } catch (e2) { return out; }
+    }
+
     function smgRsaDecrypt(enc) {
         try {
-            if (!enc || typeof enc !== "string") return "";
-            if (typeof JSEncrypt === "undefined") return "";
-            var hex = window.atob(enc).split("").map(function(ch) {
-                return ("0" + ch.charCodeAt(0).toString(16)).slice(-2);
-            }).join("").toUpperCase();
-            if (!hex) return "";
-            var crypt = new JSEncrypt();
-            crypt.setPublicKey(SMG_PUBKEY);
-            var out = "";
-            for (var pos = 0; pos < hex.length;) {
-                var chunk = hex.slice(pos, pos + 256);
-                pos += 256;
-                var bytes = (chunk.replace(/\r|\n/g, "").match(/[\da-fA-F]{2}/g) || [])
-                    .map(function(h) { return parseInt(h, 16); });
-                var b64 = window.btoa(String.fromCharCode.apply(String, bytes));
-                if (!b64) continue;
-                var m = crypt.decrypt(b64);
-                if (m) out += m;
+            if (!enc || typeof enc !== 'string') return '';
+            var key = smgRsaKey();
+            var raw = atob(enc.replace(/\s+/g, ''));
+            var bytes = new Uint8Array(raw.length);
+            for (var i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+            var blockSize = (key && key.bytes) || 128; // 1024-bit 密钥为 128 字节
+            var out = '';
+            for (var off = 0; off + blockSize <= bytes.length; off += blockSize) {
+                var c = BigInt(0);
+                for (var j = 0; j < blockSize; j++) c = (c << BigInt(8)) | BigInt(bytes[off + j]);
+                var m = smgModPow(c, key.e, key.n);
+                var hex = m.toString(16);
+                if (hex.length % 2) hex = '0' + hex;
+                var dec = new Uint8Array(hex.length / 2);
+                for (var k = 0; k < dec.length; k++) dec[k] = parseInt(hex.substr(k * 2, 2), 16);
+                var p = 0;
+                while (p < dec.length && dec[p] === 0) p++;
+                // 站点用公钥做模幂，密文块其实是 PKCS#1 签名填充（0x01），
+                // 少数通道用加密填充（0x02）。两种都按“填充到 0x00 为止”处理。
+                if (dec[p] !== 0x01 && dec[p] !== 0x02) continue;
+                p++;
+                while (p < dec.length && dec[p] !== 0) p++;
+                if (p >= dec.length) continue;
+                p++;
+                out += smgUtf8(dec.subarray(p));
             }
             return out;
         } catch (e) {
-            console.warn("[SMGTV] smgRsaDecrypt failed:", e && e.message);
-            return "";
+            smgWarn('地址解密失败：', e && e.message);
+            return '';
         }
     }
 
+    /* =========================================================================
+     * 7. API 客户端（签名放 header，与站点 axios 拦截器一致）
+     * ====================================================================== */
+
+    var origFetch = window.fetch ? window.fetch.bind(window) : null;
+
     function smgSignParams(params) {
-        var n = {
-            platform: "pc",
-            version: SMG_API_VERSION,
+        var base = {
+            platform: 'pc',
+            version: smgApiVersion(),
             nonce: Math.random().toString(36).slice(-8),
             timestamp: Math.floor(Date.now() / 1000),
-            "Api-Version": "v1"
+            'Api-Version': 'v1'
         };
         var merged = {};
-        var k;
-        for (k in params) merged[k] = params[k];
-        for (k in n) merged[k] = n[k];
+        var key;
+        for (key in (params || {})) merged[key] = params[key];
+        for (key in base) merged[key] = base[key];
         var keys = Object.keys(merged).sort();
-        var s = "";
+        var str = '';
         for (var i = 0; i < keys.length; i++) {
-            if (merged[keys[i]] != null) s += keys[i] + "=" + merged[keys[i]] + "&";
+            if (merged[keys[i]] != null) str += keys[i] + '=' + merged[keys[i]] + '&';
         }
-        merged.sign = smgMd5(smgMd5(s + SMG_API_SECRET));
+        merged.sign = smgMd5(smgMd5(str + SMG_API_SECRET));
         return merged;
     }
 
-    // NOTE: sign fields MUST go in headers, NOT in the query string. The server
-    // verifies the signature but ALSO gates address fields on request shape:
-    // the same signature sent as query params returns code 4001 with empty
-    // addresses, while header form returns code 1000 with addresses.
-    function smgApiGet(path, params) {
-        var signed = smgSignParams(params || {});
-        var q = Object.keys(params || {}).map(function(k) {
-            return encodeURIComponent(k) + "=" + encodeURIComponent(params[k]);
-        }).join("&");
-        var headers = { "Accept": "application/json, text/plain, */*" };
-        var hk;
-        for (hk in signed) headers[hk] = signed[hk];
-        headers["M-Uuid"] = localStorage.getItem("uuid") || "";
-        return fetch("https://kapi.kankanews.com" + path + (q ? "?" + q : ""), {
-            headers: headers
-        }).then(function(resp) { return resp.json(); });
+    // —— 串行节流队列：所有 API 调用排队发出，窗口预算 + 最小间隔 + 抖动。
+    // 目的不是提速，而是把请求画像压回"正常观众"：站点自己的页面一次加载
+    // 只发两三个请求，脚本引导期最多也就十来个，绝不能出现机器式的连发。
+    var _smgApiChain = Promise.resolve();
+    var _smgApiTimes = [];
+
+    function smgApiThrottle() {
+        var now = Date.now();
+        _smgApiTimes = _smgApiTimes.filter(function (t) {
+            return now - t < SMG_API_BUDGET_WINDOW;
+        });
+        var wait = 0;
+        if (_smgApiTimes.length >= SMG_API_BUDGET) {
+            // 预算耗尽：等到窗口里最早的请求滑出窗口
+            wait = SMG_API_BUDGET_WINDOW - (now - _smgApiTimes[0]);
+        }
+        if (_smgApiTimes.length) {
+            var minGap = SMG_API_MIN_INTERVAL + Math.floor(Math.random() * SMG_API_JITTER);
+            wait = Math.max(wait, _smgApiTimes[_smgApiTimes.length - 1] + minGap - now);
+        }
+        return Math.max(0, wait);
     }
 
-    function smgTokenFromUrl(url) {
+    function smgApiGet(path, params) {
+        var clean = params || {};
+        var query = Object.keys(clean).map(function (k) {
+            return encodeURIComponent(k) + '=' + encodeURIComponent(clean[k]);
+        }).join('&');
+        var url = SMG_API_ORIGIN + path + (query ? '?' + query : '');
+        smgDebug('GET', path, clean);
+
+        // 签名在真正发车时才计算：排队等待期间 nonce/timestamp 保持新鲜。
+        // wait 为 0 时不经过定时器，直接在微任务链上发车（首个请求零延迟，
+        // 也让测试的假定时器框架不必为第一个请求推进时钟）。
+        var attempt = function () {
+            var wait = smgApiThrottle();
+            var ready = wait > 0
+                ? new Promise(function (resolve) { setTimeout(resolve, wait); })
+                : Promise.resolve();
+            return ready.then(function () {
+                    _smgApiTimes.push(Date.now());
+                    var signed = smgSignParams(clean);
+                    var headers = { Accept: 'application/json, text/plain, */*' };
+                    Object.keys(signed).forEach(function (k) { headers[k] = String(signed[k]); });
+                    // 站点行为对齐：站点拦截器里是 f && (headers['M-Uuid'] = f)，
+                    // 无 uuid 时根本不发这个头，这里保持一致而不是发空串。
+                    var uuid = smgEnsureUuid();
+                    if (uuid) headers['M-Uuid'] = uuid;
+
+                    return new Promise(function (resolve, reject) {
+                        if (!origFetch) { reject(new Error('fetch unavailable')); return; }
+                        var controller = typeof AbortController === 'function' ? new AbortController() : null;
+                        var timer = setTimeout(function () {
+                            reject(new Error('API request timed out'));
+                            if (controller) { try { controller.abort(); } catch (e) {} }
+                        }, 15000);
+                        var options = { headers: headers, cache: 'no-store', credentials: 'omit' };
+                        if (controller) options.signal = controller.signal;
+                        Promise.resolve()
+                            .then(function () { return origFetch(url, options); })
+                            .then(function (resp) {
+                                if (!resp.ok) throw new Error('API HTTP ' + resp.status);
+                                return resp.json();
+                            })
+                            .then(function (data) {
+                                clearTimeout(timer);
+                                resolve(data);
+                            }, function (error) {
+                                clearTimeout(timer);
+                                reject(error);
+                            });
+                    });
+                });
+        };
+        var result = _smgApiChain.then(attempt, attempt);
+        _smgApiChain = result.catch(function () {});
+        return result;
+    }
+
+    /* =========================================================================
+     * 8. 流地址解析
+     *    volc-stream : /live/<stream>/index.m3u8?token=&volcSecret=&volcTime=
+     *    tencent     : /live/<stream>.m3u8?token=&txSecret=&txTime=(hex)
+     *    ws-channels : /live/<stream>/playlist.m3u8?token=&wsSecret=&wsTime=
+     *    回看地址    : .../timeshift.m3u8?t=(hex)&sign=&starttime=&endtime=
+     *                  .../live-<stream>.m3u8?wsSecret=&wsTime=&wsStart=&wsEnd=
+     * ====================================================================== */
+
+    function smgJwtPayload(token) {
         try {
-            var u = new URL(url);
-            var token = u.searchParams.get("token");
-            if (!token) return null;
-            var match = u.pathname.match(/\/live\/([^/]+)\//);
-            if (!match) return null;
-            var payload = JSON.parse(atob(token.split(".")[1]));
-            return {
-                token: token,
-                volcSecret: u.searchParams.get("volcSecret"),
-                volcTime: u.searchParams.get("volcTime"),
-                stream: match[1],
-                exp: payload.exp || 0
-            };
+            var part = String(token).split('.')[1];
+            if (!part) return {};
+            var b64 = part.replace(/-/g, '+').replace(/_/g, '/');
+            while (b64.length % 4) b64 += '=';
+            return JSON.parse(atob(b64)) || {};
         } catch (e) {
-            return null;
+            return {};
         }
     }
 
-    // v0.19: server shortened token TTL (seen 6min). Refresh proactively well
-    // before expiry so live playback never hits a 403 mid-stream.
-    var SMG_TOKEN_REFRESH_MARGIN = 120 * 1000;
-    function smgTokenValid(t) {
-        return !!t && !!t.token && (t.exp * 1000 - Date.now() > SMG_TOKEN_REFRESH_MARGIN);
-    }
-    function smgTokenMsLeft(t) {
-        if (!t || !t.exp) return 0;
-        return t.exp * 1000 - Date.now();
+    function smgTokenVersion(t) {
+        return (t && t.version) || '';
     }
 
-    function smgFindDonorId(vue) {
+    function smgTokenFromUrl(url) {
+        if (!url || typeof url !== 'string') return null;
+        var u;
+        try { u = new URL(url); } catch (e) { return null; }
+        var q = u.searchParams;
+        var token = q.get('token') || '';
+        var pathMatch = u.pathname.match(/\/live\/([^/]+)\//) ||
+            u.pathname.match(/\/live\/([^/]+)\.m3u8$/) ||
+            u.pathname.match(/\/live-([^/]+)\.m3u8$/);
+        var stream = pathMatch ? pathMatch[1] : '';
+        var dir = u.origin + (stream ? '/live/' + stream + '/' : u.pathname.replace(/[^/]*$/, ''));
+
+        var family = '';
+        var secretParam = '';
+        var secret = '';
+        var timeParam = '';
+        var timeRaw = '';
+        var volcTime = 0;
+        var exp = 0;
+        var version = '';
+
+        if (token) {
+            var payload = smgJwtPayload(token);
+            exp = Number(payload.exp) || 0;
+            version = payload.version || '';
+            stream = stream || payload.stream_name || '';
+            if (q.get('volcSecret')) {
+                family = 'volc'; secretParam = 'volcSecret'; timeParam = 'volcTime';
+            } else if (q.get('txSecret')) {
+                family = 'tencent'; secretParam = 'txSecret'; timeParam = 'txTime';
+            } else if (q.get('wsSecret')) {
+                family = 'ws'; secretParam = 'wsSecret'; timeParam = 'wsTime';
+            } else {
+                family = 'token';
+            }
+        } else if (q.get('sign') && q.get('t')) {
+            family = 'tencent-vod'; secretParam = 'sign'; timeParam = 't';
+        } else if (q.get('wsSecret')) {
+            family = 'ws-vod'; secretParam = 'wsSecret'; timeParam = 'wsTime';
+        } else {
+            return null;
+        }
+
+        secret = q.get(secretParam) || '';
+        timeRaw = q.get(timeParam) || '';
+        if (timeRaw) {
+            // 腾讯云系列（直播 txTime、回看 t）用 16 进制秒；火山云/网宿用十进制。
+            var hexTime = (family === 'tencent' || family === 'tencent-vod');
+            volcTime = hexTime ? parseInt(timeRaw, 16) : Number(timeRaw);
+            if (!isFinite(volcTime)) volcTime = 0;
+        }
+
+        return {
+            url: url,
+            family: family,
+            token: token,
+            secretParam: secretParam,
+            secret: secret,
+            timeParam: timeParam,
+            timeRaw: timeRaw,
+            volcTime: volcTime,
+            stream: stream,
+            origin: u.origin,
+            dir: dir,
+            exp: exp,
+            version: version
+        };
+    }
+
+    function smgTokenExpiresAt(t) {
+        if (!t) return 0;
+        var cdnExp = Number(t.volcTime);
+        if (!isFinite(cdnExp) || cdnExp <= 0) return 0;
+        var jwtExp = Number(t.exp);
+        // 回看地址（timeshift 系列）没有 JWT，只有 CDN 签名有效期。
+        if (!isFinite(jwtExp) || jwtExp <= 0) return cdnExp * 1000;
+        return Math.min(jwtExp, cdnExp) * 1000;
+    }
+    function smgTokenMsLeft(t) {
+        var at = smgTokenExpiresAt(t);
+        return at ? at - Date.now() : 0;
+    }
+    function smgTokenValid(t) {
+        return smgTokenMsLeft(t) > SMG_TOKEN_REFRESH_MARGIN;
+    }
+
+    /* =========================================================================
+     * 9. 播放地址构造
+     * ====================================================================== */
+
+    function smgBuildLiveUrl(t) {
+        if (!t) return null;
+        var base = (t.dir || (t.origin + '/live/' + t.stream + '/'));
+        var url = base + 'index.m3u8?token=' + t.token +
+            '&' + t.secretParam + '=' + t.secret +
+            '&' + t.timeParam + '=' + t.timeRaw;
+        return url;
+    }
+
+    // 直播地址绝不能带时间窗参数：当 live/touping 地址缺失而回退采用
+    // shift 地址时，其自带的 start/end（或 starttime/wsStart 等旧格式）会把
+    // "直播"钉死在一个历史时间窗上，播 30 秒就停。剥掉所有窗口参数。
+    function smgStripWindowParams(url) {
+        if (!url || typeof url !== 'string') return url;
         try {
-            var lists = [vue.programList, vue.currentProgramList, vue.playingProgramList];
-            for (var i = 0; i < lists.length; i++) {
-                var arr = lists[i];
-                if (!Array.isArray(arr)) continue;
-                for (var j = 0; j < arr.length; j++) {
-                    if (arr[j] && arr[j].is_review === 1 && arr[j].id) return arr[j].id;
-                }
+            var u = new URL(url);
+            ['start', 'end', 'startTime', 'starttime', 'endtime', 'wsStart', 'wsEnd']
+                .forEach(function (k) { u.searchParams.delete(k); });
+            return u.toString();
+        } catch (e) {
+            return url;
+        }
+    }
+
+    // 直播优先用 API 原样下发的地址：不同频道分属 volc / tencent / ws 三套 CDN，
+    // 路径形态各不相同，原样使用最稳（仅剥离时间窗参数）。
+    function smgPreferredLiveUrl(t) {
+        if (!t) return null;
+        return (t.url && smgStripWindowParams(t.url)) || smgBuildLiveUrl(t);
+    }
+
+    // 回放：火山云支持任意 start/end 时间窗（保留 6 天）；
+    // 腾讯云/网宿回看用 starttime/endtime、wsStart/wsEnd（2026 年时的格式）。
+    function smgBuildShiftUrl(t, startTime, endTime) {
+        if (!t) return null;
+        var start = Math.floor(Number(startTime));
+        if (!isFinite(start) || start <= 0) return null;
+        var end = Number(endTime) > 0 ? Math.floor(Number(endTime)) : start + 7200;
+        if (end <= start) end = start + 7200;
+        var base = (t.dir || (t.origin + '/live/' + t.stream + '/'));
+        return base + 'index.m3u8?token=' + t.token +
+            '&' + t.secretParam + '=' + t.secret +
+            '&' + t.timeParam + '=' + t.timeRaw +
+            '&start=' + start + '&end=' + end;
+    }
+
+    function smgStampShanghai(seconds) {
+        var d = new Date((Number(seconds) + 8 * 3600) * 1000);
+        function p(n) { return ('0' + n).slice(-2); }
+        return '' + d.getUTCFullYear() + p(d.getUTCMonth() + 1) + p(d.getUTCDate()) +
+            p(d.getUTCHours()) + p(d.getUTCMinutes()) + p(d.getUTCSeconds());
+    }
+
+    function smgRetimeUrl(url, startTime, endTime) {
+        if (!url) return null;
+        var u;
+        try { u = new URL(url); } catch (e) { return null; }
+        var start = Math.floor(Number(startTime));
+        if (!isFinite(start) || start <= 0) return null;
+        var end = Math.floor(Number(endTime));
+        if (!isFinite(end) || end <= start) end = start + 7200;
+        var q = u.searchParams;
+        if (q.has('starttime') || q.has('endtime')) {
+            q.set('starttime', smgStampShanghai(start));
+            q.set('endtime', smgStampShanghai(end));
+        } else if (q.has('wsStart') || q.has('wsEnd')) {
+            q.set('wsStart', smgStampShanghai(start));
+            q.set('wsEnd', smgStampShanghai(end));
+        } else {
+            q.set('start', String(start));
+            q.set('end', String(end));
+        }
+        return u.toString();
+    }
+
+    /* =========================================================================
+     * 10. Vue 定位
+     * ====================================================================== */
+
+    function smgFindComponent(root, name) {
+        if (!root) return null;
+        if (root.$options && root.$options.name === name) return root;
+        var children = root.$children || [];
+        for (var i = 0; i < children.length; i++) {
+            var found = smgFindComponent(children[i], name);
+            if (found) return found;
+        }
+        return null;
+    }
+
+    function smgIsPlayerComponent(vue) {
+        return !!(vue && typeof vue.initPlayer === 'function' && vue.programObj);
+    }
+
+    function findVue() {
+        var el = document.querySelector('.huikan');
+        if (el && smgIsPlayerComponent(el.__vue__)) return el.__vue__;
+
+        var nuxt = document.querySelector('#__nuxt');
+        if (nuxt && nuxt.__vue__) {
+            var comp = smgFindComponent(nuxt.__vue__, 'HuikanIndex');
+            if (smgIsPlayerComponent(comp)) return comp;
+        }
+
+        var candidates = document.querySelectorAll('[class*=huikan],[id*=huikan],.live-player,.video-wrap');
+        for (var i = 0; i < candidates.length; i++) {
+            if (smgIsPlayerComponent(candidates[i].__vue__)) return candidates[i].__vue__;
+        }
+
+        var all = document.querySelectorAll('*');
+        for (var j = 0; j < all.length && j < 800; j++) {
+            var v = all[j].__vue__;
+            if (smgIsPlayerComponent(v)) return v;
+            if (v && v.$children) {
+                var nested = smgFindComponent(v, 'HuikanIndex');
+                if (smgIsPlayerComponent(nested)) return nested;
+            }
+        }
+        return null;
+    }
+
+    function getCurChannelId(vue) {
+        try {
+            // 页面内换台（changeChannel）不会改 URL，排期项本身也不带 channel_id，
+            // 所以 vue 上的 currChannel / currChannelDetail 优先于 URL 查询参数。
+            if (vue) {
+                if (vue.currChannel && vue.currChannel.id != null) return String(vue.currChannel.id);
+                if (vue.currChannelDetail && vue.currChannelDetail.id != null) return String(vue.currChannelDetail.id);
+                if (vue.programObj && vue.programObj.channel_id != null) return String(vue.programObj.channel_id);
+            }
+            var qId = new URLSearchParams(location.search).get('id');
+            if (qId) return String(qId);
+            var m = location.pathname.match(/\/huikan\/(\d+)/);
+            if (m) return String(m[1]);
+            if (vue && smgGet(vue, 'programDetail.channel_info.id')) {
+                return String(smgGet(vue, 'programDetail.channel_info.id'));
             }
         } catch (e) {}
-        return SMG_DONOR_IDS[0];
+        return '10';
+    }
+
+    /* =========================================================================
+     * 11. 直播 token 获取
+     * ====================================================================== */
+
+    function smgTokenUsable(t) {
+        if (!t) return false;
+        var v = smgTokenVersion(t);
+        if (!v) return true;              // 非 JWT（回看地址）：不做版本判断
+        return smgVersionGte(v, SMG_MIN_API_VERSION);
     }
 
     function smgDateStr(offsetDays) {
         var d = new Date(Date.now() - offsetDays * 86400000);
-        var mm = ("0" + (d.getMonth() + 1)).slice(-2);
-        var dd = ("0" + d.getDate()).slice(-2);
-        return d.getFullYear() + "-" + mm + "-" + dd;
+        function p(n) { return ('0' + n).slice(-2); }
+        return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
     }
 
-    function smgEnsureToken(vue, cb) {
-        if (smgTokenValid(_smgTokenCache)) {
-            cb(_smgTokenCache);
+    function smgPickLiveAddress(info) {
+        if (!info) return '';
+        return info.live_address || info.touping_address || info.shift_address || '';
+    }
+
+    function smgEnsureToken(vue, cb, forceRefresh) {
+        var chId = getCurChannelId(vue);
+        if (_smgTokenRequests[chId]) {
+            _smgTokenRequests[chId].push(cb);
             return;
         }
-        // Candidate donor IDs: today's reviewable program first, then known-good
-        // history, then a day-by-day backward scan of the programs API (up to
-        // SMG_DONOR_SCAN_DAYS). Only programs with is_review=1 carry a
-        // shift_address; all others return empty addresses and must be skipped,
-        // not failed on. NOTE: today's reviewable program may not have aired yet
-        // (empty shift_address before broadcast), hence the backward scan.
-        var tried = {};
+        var cached = _smgTokenCache[chId];
+        if (!forceRefresh && smgTokenValid(cached)) {
+            cb(cached);
+            return;
+        }
+        _smgTokenRequests[chId] = [cb];
+
+        var finished = false;
         var queue = [];
-        function enqueue(id) {
-            if (id && !tried[id] && queue.indexOf(id) === -1) queue.push(id);
-        }
-        enqueue(smgFindDonorId(vue));
-        for (var i = 0; i < SMG_DONOR_IDS.length; i++) enqueue(SMG_DONOR_IDS[i]);
-        console.log("[SMGTV] [Token] donor queue:", queue.join(","));
-        function scanDay(offset, done) {
-            if (offset >= SMG_DONOR_SCAN_DAYS) {
-                done();
-                return;
-            }
-            var dateStr = smgDateStr(offset);
-            console.log("[SMGTV] [Token] scanning programs for donor:", dateStr);
-            smgApiGet("/content/pc/tv/programs", { channel_id: 10, date: dateStr }).then(function(data) {
-                var list = (data && data.result && data.result.programs) || [];
-                var added = 0;
-                for (var j = 0; j < list.length; j++) {
-                    if (list[j] && list[j].is_review === 1 && list[j].id &&
-                        tried[list[j].id] === undefined && queue.indexOf(list[j].id) === -1) {
-                        queue.push(list[j].id);
-                        added++;
-                    }
-                }
-                console.log("[SMGTV] [Token] scan " + dateStr + ": +" + added + " donors");
-                done();
-            }).catch(function(e) {
-                console.warn("[SMGTV] [Token] scan failed for " + dateStr + ":",
-                    e && e.message);
-                done();
+        var tried = {};
+        var scanDay = 0;
+        var scanLimit = SMG_SCAN_DAYS;
+
+        function finish(token) {
+            if (finished) return;
+            finished = true;
+            var callbacks = _smgTokenRequests[chId] || [];
+            delete _smgTokenRequests[chId];
+            callbacks.forEach(function (fn) {
+                try { fn(token); } catch (e) { smgWarn('token 回调异常：', e && e.message); }
             });
         }
-        function tryNext() {
+
+        function pushProgram(id) {
+            var num = Number(id);
+            if (!num || tried[num]) return;
+            tried[num] = true;
+            queue.push({ type: 'program', id: num });
+        }
+
+        function resetQueue(lightScan) {
+            queue = [];
+            tried = {};
+            scanDay = 0;
+            // 设备 ID 轮换后的重扫用轻量模式（只扫今天）：轮换本身已经让
+            // 服务端侧标记上升，不能再叠一整套三天扫描的突发量。
+            scanLimit = lightScan ? 1 : SMG_SCAN_DAYS;
+            if (vue && vue.programObj && vue.programObj.id) pushProgram(vue.programObj.id);
+            queue.push({ type: 'channel' });
+        }
+
+        function accept(plain, source) {
+            var t = smgTokenFromUrl(plain);
+            if (!t) { smgDebug(source + ': 地址无法解析'); return false; }
+            if (!smgTokenValid(t)) { smgDebug(source + ': 地址已过期'); return false; }
+            if (!smgTokenUsable(t)) {
+                if (_smgUuidRotations < 3) {
+                    smgWarn('拿到旧版本 token（' + smgTokenVersion(t) + '），换设备 ID 重试');
+                    if (!smgRotateUuid()) {
+                        // 冷却期内不允许轮换：放弃该地址，让队列继续试下一个候选
+                        return false;
+                    }
+                    resetQueue(true);
+                    pump();
+                    return true;    // 已接管流程
+                }
+                smgWarn('换设备 ID 后仍是旧版本 token，跳过该地址');
+                return false;
+            }
+            _smgTokenCache[chId] = t;
+            finish(t);
+            return true;
+        }
+
+        function pump() {
+            if (finished) return;
             if (!queue.length) {
-                // No candidates left — scan one more day back, then retry.
-                scanDay(smgEnsureToken._scanOffset || 0, function() {
-                    smgEnsureToken._scanOffset = (smgEnsureToken._scanOffset || 0) + 1;
-                    if (!queue.length && smgEnsureToken._scanOffset >= SMG_DONOR_SCAN_DAYS) {
-                        console.error("[SMGTV] [Token] bootstrap failed: all donors empty");
-                        cb(null);
-                        return;
-                    }
-                    if (!queue.length) {
-                        tryNext();
-                        return;
-                    }
-                    tryNext();
-                });
-                return;
-            }
-            var donorId = queue.shift();
-            if (tried[donorId]) {
-                tryNext();
-                return;
-            }
-            tried[donorId] = true;
-            console.log("[SMGTV] [Token] fetching donor program/detail:", donorId);
-            smgApiGet("/content/pc/tv/program/detail", { channel_program_id: donorId }).then(function(data) {
-                var res = (data && data.result) || {};
-                var enc = res.channel_info && res.channel_info.shift_address;
-                if (!enc && res.channel_info && res.channel_info.live_address) {
-                    enc = res.channel_info.live_address;
-                }
-                if (!enc) {
-                    console.warn("[SMGTV] [Token] donor empty, trying next (id=" + donorId + ")");
-                    tryNext();
+                if (scanDay < scanLimit) {
+                    var date = smgDateStr(scanDay++);
+                    smgApiGet('/content/app/tv/programs', { channel_id: chId, date: date })
+                        .then(function (data) {
+                            // 兼容两种返回形态（2026-11 实测）：
+                            //   PC 路径: result.programs = [节目...]
+                            //   APP 路径: result.list = [{ date, programs: [节目...] }, ...]
+                            // v1.0.0 只读 result.programs，走 APP 路径时永远拿到空数组，
+                            // 整个扫描等于没扫，回看全靠火山直拼兜底在撑。
+                            var list = smgGet(data, 'result.programs') || [];
+                            if (!list.length) {
+                                var weeks = smgGet(data, 'result.list') || [];
+                                weeks.forEach(function (w) {
+                                    if (w && Array.isArray(w.programs)) list = list.concat(w.programs);
+                                });
+                            }
+                            // 列表里的 is_review/can_review 标志已不可靠（实测多为 0），
+                            // 改用"已播完"作主过滤；地址有没有，让 program/detail 说话。
+                            // 每天最多取最近 SMG_SCAN_MAX_PER_DAY 个，控制请求量。
+                            var now = Date.now();
+                            var picked = 0;
+                            for (var i = list.length - 1; i >= 0 && picked < SMG_SCAN_MAX_PER_DAY; i--) {
+                                var p = list[i];
+                                if (!p || !p.id) continue;
+                                if (p.start_time && Number(p.start_time) * 1000 > now) continue; // 未开播
+                                if (p.end_time && Number(p.end_time) * 1000 > now) continue;     // 未播完
+                                picked++;
+                                pushProgram(p.id);
+                            }
+                            pump();
+                        })
+                        .catch(function (e) {
+                            smgDebug('排期扫描失败', date, e && e.message);
+                            pump();
+                        });
                     return;
                 }
-                var plain = smgRsaDecrypt(enc);
-                if (!plain) throw new Error("donor decrypt failed (id=" + donorId + ")");
-                var t = smgTokenFromUrl(plain);
-                if (!t) throw new Error("donor URL parse failed (id=" + donorId + ")");
-                _smgTokenCache = t;
-                if (SMG_DONOR_IDS[0] !== donorId) SMG_DONOR_IDS.unshift(donorId);
-                console.log("[SMGTV] [Token] ready via donor " + donorId + ", stream=" + t.stream,
-                    "exp=" + new Date(t.exp * 1000).toLocaleString());
-                cb(t);
-            }).catch(function(e) {
-                console.warn("[SMGTV] [Token] donor error, trying next:",
-                    e && e.message);
-                tryNext();
+                smgWarn('频道 ' + chId + ' 没有可用地址');
+                finish(null);
+                return;
+            }
+            var step = queue.shift();
+            if (step.type === 'channel') {
+                smgApiGet('/content/app/tv/channel/detail', { channel_id: chId })
+                    .then(function (data) {
+                        var info = smgGet(data, 'result') || {};
+                        var enc = smgPickLiveAddress(info);
+                        if (!enc) { smgDebug('channel/detail 未下发地址'); pump(); return; }
+                        if (!accept(smgRsaDecrypt(enc), 'channel/detail')) pump();
+                    })
+                    .catch(function (e) { smgDebug('channel/detail 失败', e && e.message); pump(); });
+                return;
+            }
+            smgApiGet('/content/app/tv/program/detail', { channel_program_id: step.id })
+                .then(function (data) {
+                    var info = smgGet(data, 'result.channel_info') || {};
+                    var enc = smgPickLiveAddress(info);
+                    if (!enc) { pump(); return; }
+                    if (!accept(smgRsaDecrypt(enc), 'program/detail#' + step.id)) pump();
+                })
+                .catch(function (e) { smgDebug('program/detail 失败', e && e.message); pump(); });
+        }
+
+        resetQueue();
+        pump();
+    }
+
+    /* =========================================================================
+     * 12. 回看地址获取
+     * ====================================================================== */
+
+    function smgEnsureReplaySource(vue, program, cb, forceRefresh) {
+        var chId = getCurChannelId(vue);
+        var key = chId + ':' + (program && program.id);
+        var cached = _smgReplayCache[key];
+        if (!forceRefresh && cached && smgTokenValid(cached)) { cb(cached); return; }
+        if (_smgReplayRequests[key]) { _smgReplayRequests[key].push(cb); return; }
+        _smgReplayRequests[key] = [cb];
+
+        var finished = false;
+        function finish(src) {
+            if (finished) return;
+            finished = true;
+            var callbacks = _smgReplayRequests[key] || [];
+            delete _smgReplayRequests[key];
+            callbacks.forEach(function (fn) {
+                try { fn(src); } catch (e) { smgWarn('回看回调异常：', e && e.message); }
             });
         }
-        smgEnsureToken._scanOffset = 0;
-        tryNext();
+
+        function fromLiveToken() {
+            // 有些频道（魔都眼、新纪实）没有排期数据，但直播 token 支持
+            // 直接拼 start/end 时间窗，火山云频道可以这样回看。
+            smgEnsureToken(vue, function (t) {
+                if (!t || t.family !== 'volc') { finish(null); return; }
+                var url = smgBuildShiftUrl(t, program.start_time, program.end_time);
+                var src = url ? smgTokenFromUrl(url) : null;
+                if (src) { src.url = url; _smgReplayCache[key] = src; }
+                finish(src);
+            }, true);
+        }
+
+        smgApiGet('/content/app/tv/program/detail', { channel_program_id: program.id })
+            .then(function (data) {
+                var info = smgGet(data, 'result.channel_info') || {};
+                var enc = info.shift_address || info.touping_shift_address || '';
+                var src = enc ? smgTokenFromUrl(smgRsaDecrypt(enc)) : null;
+                if (src && smgTokenValid(src)) {
+                    _smgReplayCache[key] = src;
+                    finish(src);
+                    return;
+                }
+                fromLiveToken();
+            })
+            .catch(function (e) {
+                smgDebug('回看地址失败', e && e.message);
+                fromLiveToken();
+            });
     }
 
-    function smgBuildShiftUrl(t, startTime) {
-        if (!t) return null;
-        return "https://volc-stream.kksmg.com/live/" + t.stream +
-            "/index.m3u8?token=" + t.token +
-            "&volcSecret=" + t.volcSecret +
-            "&volcTime=" + t.volcTime +
-            "&startTime=" + startTime;
-    }
+    /* =========================================================================
+     * 13. 播放看门狗：token 到期前续期，卡死/报错自动换源
+     * ====================================================================== */
 
-    // v0.19: bare live manifest (native sliding window, no startTime).
-    function smgBuildLiveUrl(t) {
-        if (!t) return null;
-        return "https://volc-stream.kksmg.com/live/" + t.stream +
-            "/index.m3u8?token=" + t.token +
-            "&volcSecret=" + t.volcSecret +
-            "&volcTime=" + t.volcTime;
-    }
+    var _smgWatchdogCleanup = null;
 
-    // v0.19: live watchdog — refresh token + switchURL before expiry, and
-    // recover from 403/fatal HLS errors by rebuilding the source.
-    var _smgWatchdogTimer = null;
-    function smgStartLiveWatchdog(vue, player, getUrl) {
-        smgStopLiveWatchdog();
+    function smgStartPlaybackWatchdog(vue, player, switchSource, options) {
+        smgStopPlaybackWatchdog();
+        var opts = options || {};
+        var channelId = getCurChannelId(vue);
+        var activeToken = opts.initial || _smgTokenCache[channelId];
+        var renew = opts.renew || function (done) { smgEnsureToken(vue, done, true); };
+        var stopped = false;
+        var refreshing = false;
+        var needsRecovery = false;
+        var errorGeneration = 0;
         var failures = 0;
-        _smgWatchdogTimer = setInterval(function() {
-            try {
-                if (!vue.player || vue.player !== player) {
-                    smgStopLiveWatchdog();
-                    return;
-                }
-                var left = smgTokenMsLeft(_smgTokenCache);
-                if (left < SMG_TOKEN_REFRESH_MARGIN) {
-                    console.log("[SMGTV] [Live] token expiring in " + Math.max(0, Math.round(left / 1000)) +
-                        "s, refreshing...");
-                    _smgTokenCache = null;
-                    smgEnsureToken(vue, function(t) {
-                        if (!t || !vue.player || vue.player !== player) return;
-                        var url = getUrl(t);
-                        if (!url || typeof player.switchURL !== "function") return;
-                        console.log("[SMGTV] [Live] switching to fresh token URL");
-                        try {
-                            Promise.resolve(player.switchURL(url, { seamless: false, currentTime: 0 }))
-                                .then(function() {
-                                    failures = 0;
-                                    if (player.paused) { try { player.play(); } catch (e) {} }
-                                    console.log("[SMGTV] [Live] token refresh done");
-                                })
-                                .catch(function(e) {
-                                    console.error("[SMGTV] [Live] token refresh failed:", e && e.message);
-                                });
-                        } catch (e) {
-                            console.error("[SMGTV] [Live] switchURL threw:", e && e.message);
-                        }
-                    });
-                    return;
-                }
-                // Stalled with error? try one seamless recovery.
-                var vd = player.video;
-                if (vd && vd.error && vd.error.code === 4 && failures < 3) {
-                    failures++;
-                    console.warn("[SMGTV] [Live] media error 4, recovery attempt " + failures);
-                    _smgTokenCache = null;
-                    smgEnsureToken(vue, function(t) {
-                        if (!t || !vue.player || vue.player !== player) return;
-                        var url = getUrl(t);
-                        if (!url || typeof player.switchURL !== "function") return;
-                        try {
-                            Promise.resolve(player.switchURL(url, { seamless: false, currentTime: 0 }))
-                                .then(function() { if (player.paused) { try { player.play(); } catch (e) {} } })
-                                .catch(function() {});
-                        } catch (e) {}
-                    });
-                } else if (vd && !vd.error) {
-                    failures = 0;
-                }
-            } catch (e) {
-                console.warn("[SMGTV] [Live] watchdog tick failed:", e && e.message);
+        var retryAt = 0;
+        var lastPosition = Number(player.currentTime) || 0;
+        var lastProgressAt = Date.now();
+
+        function isCurrent() {
+            return !stopped && !vue._isDestroyed && vue.player === player &&
+                getCurChannelId(vue) === channelId;
+        }
+        function failed(error) {
+            if (!isCurrent()) return;
+            refreshing = false;
+            needsRecovery = true;
+            failures++;
+            retryAt = Date.now() + Math.min(120000, 15000 * Math.pow(2, Math.min(failures - 1, 3)));
+            smgWarn('续期失败，' + Math.round((retryAt - Date.now()) / 1000) + 's 后重试：', error && error.message);
+        }
+        function tick() {
+            if (stopped) return;
+            if (!isCurrent()) { cleanup(); return; }
+            var now = Date.now();
+            var video = player.video;
+            var position = Number(player.currentTime) || 0;
+            if (position !== lastPosition || player.paused || (video && (video.seeking || video.ended))) {
+                lastProgressAt = now;
+            } else if (now - lastProgressAt >= 60000) {
+                needsRecovery = true;
             }
-        }, 30000);
-        console.log("[SMGTV] [Live] watchdog started (30s tick)");
-    }
-    function smgStopLiveWatchdog() {
-        if (_smgWatchdogTimer) {
-            clearInterval(_smgWatchdogTimer);
-            _smgWatchdogTimer = null;
-        }
-    }
+            lastPosition = position;
+            if (video && video.error && video.error.code !== 1) needsRecovery = true;
+            if (refreshing || now < retryAt) return;
+            if (!needsRecovery && smgTokenMsLeft(activeToken) > SMG_TOKEN_REFRESH_MARGIN) return;
 
-    // ===== 4c. Replay: build volc-stream shift URL for past programs =====
-    // The CDN supports time-shift via &startTime= parameter on the same /live/ stream.
-    // Each manifest returns ~30s; HLS.js auto-polls for continuous playback.
-    // v0.18: token comes from the async donor bootstrap (smgEnsureToken), NOT from
-    // the live player URL (server emptied ch10 live_address, so no live URL exists).
-    function buildShiftUrl(playerUrl, startTime) {
-        try {
-            var url = new URL(playerUrl);
-            var token = url.searchParams.get("token");
-            var volcSecret = url.searchParams.get("volcSecret");
-            var volcTime = url.searchParams.get("volcTime");
-            var match = url.pathname.match(/\/live\/([^/]+)\//);
-            if (!match || !token) return null;
-            var streamName = match[1];
-            return "https://volc-stream.kksmg.com/live/" + streamName +
-                "/index.m3u8?token=" + token +
-                "&volcSecret=" + volcSecret +
-                "&volcTime=" + volcTime +
-                "&startTime=" + startTime;
-        } catch(e) {
-            console.warn("[SMGTV] buildShiftUrl error:", e);
-            return null;
-        }
-    }
-
-    // ===== 4c. Replay: dynamic startTime + real source-switch seeking =====
-    // ROOT CAUSE: CDN shift manifest returns only 3 segments (~30s) for a fixed startTime.
-    // Same startTime → same 3 segments every time. After 30s, HLS.js re-fetches → same data → freeze.
-    // FIX: Before each manifest load, rewrite startTime = programStartTime + playback position.
-    // This makes each poll fetch segments from the CURRENT playback position, enabling infinite replay.
-    // For seek: switch the complete HLS source so old MSE data cannot remain on screen.
-    var _initPlayerPatched = false;
-    function patchInitPlayer(vue) {
-        if (_initPlayerPatched) return;
-        if (!vue || typeof vue.initPlayer !== "function") return;
-
-        var origInitPlayer = vue.initPlayer;
-        vue.initPlayer = function() {
-            try {
-                var pObj = vue.programObj;
-                // Any program with start_time — create player directly via donor token.
-                // v0.18: server emptied ch10 live_address, so the old "steal token from
-                // live player URL" path is dead. smgEnsureToken fetches a donor
-                // shift_address (daily sports news) and decrypts a fresh token.
-                // Works for live-edge (play=1, startTime=now-30s) and replay alike.
-                if (pObj && pObj.start_time) {
-                    var self = this;
-                    var args = arguments;
-                    // v0.19: live uses the BARE manifest (native sliding window).
-                    // The old startTime=now-30s trick pins playback to a fixed
-                    // window whose token expires mid-stream (server now issues
-                    // ~6min TTL) → 403 → spinner. Bare URL + watchdog refresh
-                    // keeps live running indefinitely.
-                    var isLiveEdge = pObj.play !== 0;
-                    var wantStart = isLiveEdge ? 0 : pObj.start_time;
-                    smgEnsureToken(vue, function(t) {
-                        if (!t) {
-                            console.error("[SMGTV] [Replay] no token, falling back to orig initPlayer");
-                            return origInitPlayer.apply(self, args);
-                        }
-                        var shiftUrl = isLiveEdge ? smgBuildLiveUrl(t) : smgBuildShiftUrl(t, wantStart);
-                        if (shiftUrl) {
-                            pObj.is_shield = 0;
-                            pObj.is_review = 1;
-                            vue.isCopyright = true;
-                            vue.destroyPlayer();
-
-                            var volume = localStorage.getItem("playerVolume");
-                            volume = volume ? Number(volume) : 0.5;
-
-                            // Track program start time for dynamic startTime calculation.
-                            // Live (play=1): bare manifest is already a sliding window —
-                            // NO virtual-pos rewriting, watchdog handles token refresh.
-                            var programStartTime = isLiveEdge ? Math.floor(Date.now() / 1000) : pObj.start_time;
-                            var programEndTime = pObj.end_time || (programStartTime + 7200);
-
-                            vue.player = new vue.$xgplayer({
-                                el: vue.$refs.livePlayer,
-                                url: shiftUrl,
-                                isLive: isLiveEdge,
-                                fluid: true,
-                                crossOrigin: true,
-                                controls: true,
-                                volume: volume,
-                                playbackRate: [2, 1.5, 1.25, 1, 0.75, 0.5],
-                                ignores: ["cssFullscreen"],
-                                keyShortcut: true,
-                                lang: "zh-cn",
-                                closeVideoClick: true,
-                                plugins: [vue.$hlsPlayer]
-                            });
-                            vue.player.muted = vue.isMuted;
-
-                            // --- Hook into HLS.js manifest loader for dynamic startTime ---
-                            function hookManifestLoader(player) {
-                                // Wait for HLS.js plugin to initialize (may need a tick)
-                                var attempts = 0;
-                                var hookTimer = setInterval(function() {
-                                    attempts++;
-                                    var hlsPlugin = player.plugins && player.plugins.hls;
-                                    var hls = hlsPlugin && hlsPlugin.hls;
-                                    if (!hls || !hls._manifestLoader) {
-                                        if (attempts > 20) { clearInterval(hookTimer); }
-                                        return;
-                                    }
-                                    clearInterval(hookTimer);
-
-                                    var manifestLoader = hls._manifestLoader;
-                                    var origMlLoad = manifestLoader.load.bind(manifestLoader);
-
-                                    // --- Seek + position tracking ---
-                                    // HLS.js returns a short, relative media timeline after every
-                                    // shift-manifest load. Calling manifestLoader.load() alone only
-                                    // downloads the manifest; it does not replace the old MSE buffer.
-                                    //
-                                    // Use xgplayer.switchURL() for a real source switch. Its HLS
-                                    // implementation clears the old buffer, loads the new manifest,
-                                    // selects the first segment, and starts the media at relative 0.
-                                    // _virtualPos is the position in the full program and is exposed
-                                    // to the progress controls through offsetCurrentTime.
-                                    var _virtualPos = 0;
-                                    var _virtualPosTs = Date.now();
-                                    var _isSeeking = false;
-                                    var _hasUserSeek = false;
-                                    var _seekGeneration = 0;
-                                    var _seekDebounceTimer = null;
-                                    var _seekSwitchQueue = Promise.resolve();
-
-                                    // The HLS plugin resets offsetCurrentTime to -1 while it
-                                    // clears/rebuilds MediaSource. Install an instance-level
-                                    // logical-time property so the progress/time controls keep
-                                    // showing the program position during and after that reset.
-                                    try {
-                                        Object.defineProperty(player, "offsetCurrentTime", {
-                                            get: function() { return _virtualPos; },
-                                            set: function() {},
-                                            configurable: true,
-                                            enumerable: true
-                                        });
-                                    } catch (e) {
-                                        console.warn("[SMGTV] [Replay] Could not lock offsetCurrentTime:", e);
-                                    }
-
-                                    function clampVirtualPos(pos) {
-                                        pos = Number(pos);
-                                        if (!isFinite(pos)) return 0;
-                                        return Math.max(0, Math.min(
-                                            programEndTime - programStartTime, pos));
-                                    }
-
-                                    function publishVirtualPos() {
-                                        // The instance getter above is the source of truth. Keep
-                                        // this call for fallback compatibility if defineProperty
-                                        // is unavailable in an older browser.
-                                        player.offsetCurrentTime = _virtualPos;
-                                    }
-
-                                    // Advance the program position independently from the relative
-                                    // media currentTime. This survives HLS.js resetting media time
-                                    // to 0 after a source switch.
-                                    setInterval(function() {
-                                        if (!player.paused && !_isSeeking) {
-                                            var now = Date.now();
-                                            _virtualPos += (now - _virtualPosTs) / 1000;
-                                            _virtualPosTs = now;
-                                            _virtualPos = clampVirtualPos(_virtualPos);
-                                            publishVirtualPos();
-                                        } else {
-                                            _virtualPosTs = Date.now();
-                                        }
-                                    }, 500);
-
-                                    // Before the first user seek, media time and program time are
-                                    // identical, so it is safe to synchronize the virtual position.
-                                    setInterval(function() {
-                                        if (!player.paused && !_isSeeking && !_hasUserSeek) {
-                                            _virtualPos = clampVirtualPos(player.currentTime);
-                                            _virtualPosTs = Date.now();
-                                            publishVirtualPos();
-                                        }
-                                    }, 1000);
-                                    publishVirtualPos();
-
-                                    // Override player.seek() — the progress plugin calls this for a
-                                    // user click/drag. Do NOT call the original seek(time): the new
-                                    // manifest's media timeline starts at 0, not at `time` (2400s).
-                                    player.seek = function(time) {
-                                        var target = clampVirtualPos(time);
-                                        var seekTs = Math.floor(programStartTime + target);
-                                        ++_seekGeneration;
-                                        var wasPaused = player.paused;
-                                        _hasUserSeek = true;
-                                        _virtualPos = target;
-                                        _virtualPosTs = Date.now();
-                                        _isSeeking = true;
-                                        publishVirtualPos();
-
-                                        if (_seekDebounceTimer) {
-                                            clearTimeout(_seekDebounceTimer);
-                                        }
-
-                                        console.log("[SMGTV] [Replay] Seek target → pos=" +
-                                            target.toFixed(1) + "s", "seekTime=" + seekTs);
-
-                                        // The progress plugin calls seek repeatedly while dragging.
-                                        // Switch only once after the drag settles; otherwise several
-                                        // asynchronous HLS resets race and the last old request wins.
-                                        _seekDebounceTimer = setTimeout(function() {
-                                            var finalTarget = _virtualPos;
-                                            var finalTs = Math.floor(programStartTime + finalTarget);
-                                            var finalGeneration = _seekGeneration;
-                                            var finalWasPaused = player.paused;
-
-                                            // A drag can produce several seek() calls. Queue complete
-                                            // source switches so an older async switch cannot race
-                                            // with and overwrite the latest target.
-                                            _seekSwitchQueue = _seekSwitchQueue.catch(function() {}).then(function() {
-                                                if (finalGeneration !== _seekGeneration) return;
-
-                                                var seekUrl = smgBuildShiftUrl(_smgTokenCache, finalTs);
-                                                if (!seekUrl || typeof player.switchURL !== "function") {
-                                                    console.error("[SMGTV] [Replay] switchURL unavailable; seek cancelled");
-                                                    _isSeeking = false;
-                                                    return;
-                                                }
-
-                                                console.log("[SMGTV] [Replay] Switching source:",
-                                                    "vPos=" + finalTarget.toFixed(1) + "s",
-                                                    "seekTime=" + finalTs);
-
-                                                // switchURL performs the full HLS reset. currentTime: 0
-                                                // is relative to the new manifest, not the program.
-                                                var switchPromise;
-                                                try {
-                                                    switchPromise = player.switchURL(seekUrl, {
-                                                        seamless: false,
-                                                        currentTime: 0
-                                                    });
-                                                } catch (error) {
-                                                    _isSeeking = false;
-                                                    console.error("[SMGTV] [Replay] Seek source switch failed:", error);
-                                                    return;
-                                                }
-
-                                                return Promise.resolve(switchPromise).then(function() {
-                                                    if (finalGeneration !== _seekGeneration) return;
-                                                    _isSeeking = false;
-                                                    _virtualPosTs = Date.now();
-                                                    publishVirtualPos();
-                                                    if (finalWasPaused) player.pause();
-                                                    else player.play();
-                                                    console.log("[SMGTV] [Replay] Seek source switched:",
-                                                        "vPos=" + _virtualPos.toFixed(1) + "s");
-                                                }).catch(function(error) {
-                                                    if (finalGeneration !== _seekGeneration) return;
-                                                    _isSeeking = false;
-                                                    console.error("[SMGTV] [Replay] Seek source switch failed:", error);
-                                                });
-                                            });
-                                        }, 150);
-
-                                        return undefined;
-                                    };
-
-                                    // Override manifestLoader.load — ALWAYS use _virtualPos
-                                    manifestLoader.load = function(url) {
-                                        if (typeof url === "string" && url.indexOf("startTime=") !== -1) {
-                                            var newStartTime = Math.floor(programStartTime + _virtualPos);
-                                            var newUrl = url.replace(/startTime=\d+/, "startTime=" + newStartTime);
-                                            if (newUrl !== url) {
-                                                console.log("[SMGTV] [Replay] startTime→",
-                                                    "vPos=" + _virtualPos.toFixed(1) + "s",
-                                                    "→ ts=" + newStartTime);
-                                            }
-                                            return origMlLoad(newUrl);
-                                        }
-                                        return origMlLoad.apply(this, arguments);
-                                    };
-
-                                    console.log("[SMGTV] [Replay] Manifest loader hooked (virtual pos tracker)");
-                                    var dur = programEndTime - programStartTime;
-                                    // Override video.duration with a getter so xgplayer always
-                                    // sees the real program duration (even if codec fails to init)
-                                    Object.defineProperty(player.video, "duration", {
-                                        get: function() { return dur; },
-                                        configurable: true
-                                    });
-                                    player._duration = dur;
-
-                                    console.log("[SMGTV] [Replay] Program duration set:",
-                                        dur + "s (" + (dur / 60).toFixed(1) + " min)");
-                                }, 200);
-                            }
-
-                            // Live-edge needs no virtual-pos machinery: the manifest is
-                            // already a live sliding window. Watchdog keeps the token
-                            // fresh instead. Only hook for replay.
-                            if (!isLiveEdge) {
-                                hookManifestLoader(vue.player);
-                            } else {
-                                smgStartLiveWatchdog(vue, vue.player, function(tok) {
-                                    return smgBuildLiveUrl(tok);
-                                });
-                            }
-
-                            // Event handlers
-                            vue.player.on("canplay", function() {
-                                vue.isLoading = false;
-                                // Force xgplayer to pick up our overridden duration
-                                if (!isLiveEdge) vue.player.video.dispatchEvent(new Event("loadedmetadata"));
-                            });
-                            vue.player.on("ended", function() {
-                                if (vue.programObj.play === 0 && typeof vue.playNextProgram === "function") {
-                                    vue.playNextProgram();
-                                }
-                            });
-                            setTimeout(function() { vue.player.play(); }, 200);
-                            vue.player.video.addEventListener("click", function() {
-                                if (vue.player.paused) vue.player.play();
-                                else vue.player.pause();
-                            });
-
-                            console.log("[SMGTV] [Replay] Direct player created for:", pObj.name,
-                                "startTime:", programStartTime,
-                                "duration:", (programEndTime - programStartTime) + "s",
-                                "url:", shiftUrl.substring(0, 80));
+            refreshing = true;
+            var generation = errorGeneration;
+            var resume = needsRecovery || !player.paused;
+            smgDebug('续期频道', channelId, '剩余', Math.round(smgTokenMsLeft(activeToken) / 1000), 's');
+            renew(function (t) {
+                if (!isCurrent()) return;
+                if (!t) { failed(new Error('no usable playback credentials')); return; }
+                Promise.resolve()
+                    .then(function () { if (isCurrent()) return switchSource(t); })
+                    .then(function () {
+                        if (!isCurrent()) return;
+                        if (generation !== errorGeneration) {
+                            failed(new Error('playback error during source switch'));
                             return;
                         }
-                        console.warn("[SMGTV] [Replay] shift URL build failed, falling back to orig initPlayer");
-                        return origInitPlayer.apply(self, args);
-                    });
-                    // Token fetch is async; tell the caller we handled it.
-                    return;
-                }
-            } catch(e) {
-                console.error("[SMGTV] [Replay] initPlayer intercept error:", e);
+                        activeToken = t;
+                        refreshing = false;
+                        needsRecovery = false;
+                        failures = 0;
+                        retryAt = Date.now() + 15000;
+                        lastPosition = Number(player.currentTime) || 0;
+                        lastProgressAt = Date.now();
+                        if (!resume) player.pause();
+                        else if (player.paused) {
+                            try {
+                                Promise.resolve(player.play()).catch(function (e) {
+                                    smgDebug('play() 被拒绝', e && e.message);
+                                });
+                            } catch (e) { smgDebug('play() 失败', e && e.message); }
+                        }
+                        smgInfo('已续期，到期时间', new Date(smgTokenExpiresAt(t)).toLocaleString());
+                    })
+                    .catch(failed);
+            });
+        }
+        function onError() {
+            if (!isCurrent()) return;
+            errorGeneration++;
+            needsRecovery = true;
+            tick();
+        }
+        function cleanup() {
+            stopped = true;
+            clearInterval(timer);
+            if (typeof player.off === 'function') player.off('error', onError);
+            if (player.video && player.video.removeEventListener) {
+                player.video.removeEventListener('error', onError);
             }
-            return origInitPlayer.apply(this, arguments);
+        }
+        var timer = setInterval(tick, SMG_TICK);
+        if (typeof player.on === 'function') player.on('error', onError);
+        if (player.video && player.video.addEventListener) player.video.addEventListener('error', onError);
+        _smgWatchdogCleanup = cleanup;
+    }
+
+    function smgStopPlaybackWatchdog() {
+        if (_smgWatchdogCleanup) {
+            _smgWatchdogCleanup();
+            _smgWatchdogCleanup = null;
+        }
+    }
+
+    /* =========================================================================
+     * 14. 接管 initPlayer
+     * ====================================================================== */
+
+    function smgPlayerElement(vue) {
+        return (vue.$refs && (vue.$refs.livePlayer || vue.$refs.playerBox || vue.$refs.player)) ||
+            document.querySelector('#livePlayer') || null;
+    }
+
+    function smgBuildPlayer(vue, url, isLive, programStart, programEnd, title) {
+        if (!vue || !url) return null;
+        if (typeof vue.destroyPlayer === 'function') vue.destroyPlayer();
+        var volume = 0.5;
+        try {
+            var saved = localStorage.getItem('playerVolume');
+            if (saved) volume = Number(saved) || 0.5;
+        } catch (e) {}
+
+        var player = new vue.$xgplayer({
+            el: smgPlayerElement(vue),
+            url: url,
+            isLive: !!isLive,
+            fluid: true,
+            crossOrigin: true,
+            controls: true,
+            volume: volume,
+            playbackRate: [2, 1.5, 1.25, 1, 0.75, 0.5],
+            ignores: ['cssFullscreen'],
+            keyShortcut: true,
+            lang: 'zh-cn',
+            closeVideoClick: true,
+            plugins: vue.$hlsPlayer ? [vue.$hlsPlayer] : []
+        });
+        vue.player = player;
+        try { player.muted = !!vue.isMuted; } catch (e) {}
+
+        if (player.on) {
+            player.on('canplay', function () {
+                vue.isLoading = false;
+                if (!isLive && player.video && typeof Event === 'function') {
+                    try { player.video.dispatchEvent(new Event('loadedmetadata')); } catch (e) {}
+                }
+            });
+            player.on('ended', function () {
+                if (!isLive && vue.programObj && vue.programObj.play === 0 &&
+                    typeof vue.playNextProgram === 'function') {
+                    vue.playNextProgram();
+                }
+            });
+        }
+        setTimeout(function () {
+            if (vue.player === player) {
+                try { Promise.resolve(player.play()).catch(function () {}); } catch (e) {}
+            }
+        }, 200);
+        if (player.video && player.video.addEventListener) {
+            player.video.addEventListener('click', function () {
+                if (!vue.player) return;
+                if (vue.player.paused) vue.player.play(); else vue.player.pause();
+            });
+        }
+        smgInfo('播放器已接管：', title || '', isLive ? '直播' : '回看');
+        return player;
+    }
+
+    function patchInitPlayer(vue) {
+        if (!vue || typeof vue.initPlayer !== 'function' || vue.__smgInitPatched) return;
+        var origInitPlayer = vue.initPlayer;
+
+        vue.initPlayer = function () {
+            var pObj = vue.programObj;
+            if (!pObj || !pObj.start_time) return origInitPlayer.apply(this, arguments);
+
+            var channelId = getCurChannelId(vue);
+            var requestKey = channelId + ':' + pObj.id + ':' + pObj.play;
+            if (vue.__smgInitKey === requestKey) return;
+            vue.__smgInitKey = requestKey;
+
+            var generation = (vue.__smgInitGen || 0) + 1;
+            vue.__smgInitGen = generation;
+            var self = this;
+            var args = arguments;
+            var isLive = pObj.play !== 0;
+            var programStart = isLive ? Math.floor(Date.now() / 1000) : Number(pObj.start_time);
+            var programEnd = Number(pObj.end_time) || 0;
+            if (!programEnd || programEnd <= programStart) programEnd = programStart + 7200;
+
+            function current() {
+                return !vue._isDestroyed &&
+                    vue.__smgInitGen === generation &&
+                    vue.player !== null &&
+                    getCurChannelId(vue) === channelId &&
+                    vue.programObj && String(vue.programObj.id) === String(pObj.id) &&
+                    (vue.programObj.play !== 0) === isLive;
+            }
+
+            function bail(message) {
+                if (message) smgWarn(message);
+                vue.__smgInitKey = null;
+                return origInitPlayer.apply(self, args);
+            }
+
+            if (isLive) {
+                smgEnsureToken(vue, function (t) {
+                    if (vue.__smgInitGen !== generation || vue._isDestroyed) return;
+                    if (!t) { bail('没有可用直播地址，回退站点播放器'); return; }
+                    var url = smgPreferredLiveUrl(t);
+                    if (!url) { bail('直播地址构造失败'); return; }
+                    smgStopPlaybackWatchdog();
+                    var player = smgBuildPlayer(vue, url, true, programStart, programEnd, pObj.name);
+                    if (!player) { bail('播放器创建失败'); return; }
+                    smgStartPlaybackWatchdog(vue, player, function (next) {
+                        return player.switchURL(smgPreferredLiveUrl(next), { seamless: false, currentTime: 0 });
+                    });
+                }, false);
+                return;
+            }
+
+            smgEnsureReplaySource(vue, pObj, function (src) {
+                if (vue.__smgInitGen !== generation || vue._isDestroyed) return;
+                if (!src) { bail('没有可用回看地址，回退站点播放器'); return; }
+                var sourceUrl = src.url;
+                var duration = Math.max(60, programEnd - programStart);
+                var virtualPos = 0;
+                var virtualTs = Date.now();
+                var seeking = false;
+                var seekGen = 0;
+                var seekTimer = null;
+                var switchQueue = Promise.resolve();
+
+                smgStopPlaybackWatchdog();
+                var player = smgBuildPlayer(vue, smgRetimeUrl(sourceUrl, programStart, programEnd) || sourceUrl,
+                    false, programStart, programEnd, pObj.name);
+                if (!player) { bail('播放器创建失败'); return; }
+
+                function clamp(pos) {
+                    var n = Number(pos);
+                    if (!isFinite(n)) return 0;
+                    return Math.max(0, Math.min(duration, n));
+                }
+                function publish() {
+                    try { player.offsetCurrentTime = virtualPos; } catch (e) {}
+                }
+                try {
+                    Object.defineProperty(player, 'offsetCurrentTime', {
+                        get: function () { return virtualPos; },
+                        set: function () {},
+                        configurable: true,
+                        enumerable: true
+                    });
+                } catch (e) { smgDebug('offsetCurrentTime 定义失败', e && e.message); }
+                if (player.video) {
+                    try {
+                        Object.defineProperty(player.video, 'duration', {
+                            get: function () { return duration; },
+                            configurable: true
+                        });
+                    } catch (e) {}
+                }
+
+                var positionTimer = setInterval(function () {
+                    if (vue.player !== player) { clearInterval(positionTimer); return; }
+                    if (!player.paused && !seeking) {
+                        var now = Date.now();
+                        virtualPos = clamp(virtualPos + (now - virtualTs) / 1000);
+                        virtualTs = now;
+                        publish();
+                    } else {
+                        virtualTs = Date.now();
+                    }
+                }, 500);
+
+                player.seek = function (time) {
+                    var target = clamp(time);
+                    virtualPos = target;
+                    virtualTs = Date.now();
+                    seeking = true;
+                    publish();
+                    var myGen = ++seekGen;
+                    if (seekTimer) clearTimeout(seekTimer);
+                    seekTimer = setTimeout(function () {
+                        var at = Math.floor(programStart + virtualPos);
+                        switchQueue = switchQueue.catch(function () {}).then(function () {
+                            if (myGen !== seekGen || vue.player !== player) return;
+                            var url = smgRetimeUrl(sourceUrl, at, programEnd);
+                            if (!url || typeof player.switchURL !== 'function') { seeking = false; return; }
+                            var wasPaused = player.paused;
+                            return Promise.resolve(player.switchURL(url, { seamless: false, currentTime: 0 }))
+                                .then(function () {
+                                    seeking = false;
+                                    virtualTs = Date.now();
+                                    publish();
+                                    if (wasPaused) player.pause(); else player.play();
+                                })
+                                .catch(function (e) {
+                                    seeking = false;
+                                    smgWarn('跳转失败：', e && e.message);
+                                });
+                        });
+                    }, 150);
+                };
+
+                smgStartPlaybackWatchdog(vue, player, function (next) {
+                    seeking = true;
+                    var at = Math.floor(programStart + virtualPos);
+                    switchQueue = switchQueue.catch(function () {}).then(function () {
+                        if (vue.player !== player) return;
+                        var url = smgRetimeUrl(next.url || sourceUrl, at, programEnd);
+                        return Promise.resolve(player.switchURL(url, { seamless: false, currentTime: 0 }))
+                            .then(function () {
+                                seeking = false;
+                                virtualTs = Date.now();
+                                publish();
+                            }, function (e) {
+                                seeking = false;
+                                throw e;
+                            });
+                    });
+                    return switchQueue;
+                }, {
+                    initial: src,
+                    renew: function (done) { smgEnsureReplaySource(vue, pObj, done, true); }
+                });
+
+                publish();
+                smgDebug('回看时间窗', programStart, '-', programEnd, '时长', duration, 's');
+            }, false);
         };
-        _initPlayerPatched = true;
-        console.log("[SMGTV] [Replay] initPlayer patched");
+        vue.__smgInitPatched = true;
+        smgDebug('initPlayer 已接管');
+    }
+
+    /* =========================================================================
+     * 15. 解除页面限制
+     * ====================================================================== */
+
+    function smgFixProgram(obj) {
+        if (!obj) return;
+        obj.is_shield = 0;
+        obj.is_review = 1;
+        obj.can_review = 1;
+        // isOutDate 表示「还没开播」，只对已开始的节目放开，避免把未来节目变成可点。
+        if (obj.start_time && Number(obj.start_time) * 1000 <= Date.now()) obj.isOutDate = 0;
+    }
+
+    // 站点 changeProgram 有两道门：isOutDate===1 直接 return、can_review===0 且非直播 return。
+    // 历史节目正是被第二道挡住，initPlayer 根本不会被调用，所以必须先放开数据。
+    // handleProgramList 是站点生成列表的唯一入口，包装它能覆盖每次刷新后的新对象。
+    function patchChangeProgram(vue) {
+        if (!vue || vue.__smgChangePatched) return;
+        if (typeof vue.handleProgramList === 'function') {
+            var origList = vue.handleProgramList;
+            vue.handleProgramList = function (list) {
+                if (Array.isArray(list)) list.forEach(smgFixProgram);
+                var result = origList.apply(this, arguments);
+                if (Array.isArray(result)) result.forEach(smgFixProgram);
+                if (Array.isArray(this.currentProgramList)) this.currentProgramList.forEach(smgFixProgram);
+                return result;
+            };
+        }
+        if (typeof vue.changeProgram === 'function') {
+            var orig = vue.changeProgram;
+            vue.changeProgram = function (item) {
+                smgFixProgram(item);
+                return orig.apply(this, arguments);
+            };
+        }
+        vue.__smgChangePatched = true;
+    }
+
+    // 直接按节目对象启动播放，绕开站点 changeProgram 的全部校验与埋点逻辑。
+    function smgPlayProgram(vue, item) {
+        if (!vue || !item || !item.id) return false;
+        smgFixProgram(item);
+        vue.programObj = item;
+        vue.isLoading = true;
+        vue.__smgInitKey = null;
+        vue.__smgInitGen = (vue.__smgInitGen || 0) + 1;
+        if (typeof vue.getProgramDetail === 'function') {
+            try { Promise.resolve(vue.getProgramDetail()).catch(function () {}); } catch (e) {}
+        }
+        try { vue.initPlayer(); } catch (e) { smgWarn('回看启动失败：', e && e.message); return false; }
+        if (typeof vue.$forceUpdate === 'function') vue.$forceUpdate();
+        return true;
+    }
+
+    // 兜底：站点若改名 changeProgram，仍能从 DOM 点击直接接管受限节目。
+    function smgBindProgramClicks(vue) {
+        if (vue.__smgClickBound) return;
+        vue.__smgClickBound = true;
+        document.addEventListener('click', function (event) {
+            var target = event.target;
+            if (!target || !target.closest) return;
+            var li = target.closest('.program-list li') || target.closest('.program-container li');
+            if (!li || !li.parentNode) return;
+            var list = vue.currentProgramList;
+            if (!Array.isArray(list) || !list.length) return;
+            var rows = Array.prototype.filter.call(li.parentNode.children, function (el) {
+                return el.tagName === 'LI';
+            });
+            var item = list[rows.indexOf(li)];
+            if (!item || !item.id) return;
+            // 站点本来就能播的节目交给它自己处理，只拦截被限制的。
+            if (item.play === 1 || (item.can_review !== 0 && item.isOutDate !== 1)) return;
+            // 未开播的节目不劫持：留给站点自己的"未开播"提示，
+            // 避免为注定拿不到地址的节目白白消耗 API 预算。
+            if (item.start_time && Number(item.start_time) * 1000 > Date.now()) return;
+            event.preventDefault();
+            event.stopPropagation();
+            smgDebug('接管节目点击', item.id, item.name);
+            smgPlayProgram(vue, item);
+        }, true);
     }
 
     function tryPatch() {
         var vue = findVue();
         if (!vue) return false;
 
-        console.log("[SMGTV] Vue component found, patching...");
-
-        // Patch initPlayer for replay (only once)
         patchInitPlayer(vue);
+        patchChangeProgram(vue);
+        smgBindProgramClicks(vue);
 
-        function fixObj(o) {
-            if (!o) return;
-            o.is_shield = 0;
-            o.is_review = 1;
-            o.can_review = 1;
-        }
-        fixObj(vue.programObj);
-        fixObj(vue.programDetail);
-        fixObj(vue.playingProgramObj);
-        if (Array.isArray(vue.programList)) vue.programList.forEach(fixObj);
-        if (Array.isArray(vue.currentProgramList)) vue.currentProgramList.forEach(fixObj);
+        smgFixProgram(vue.programObj);
+        smgFixProgram(vue.programDetail);
+        smgFixProgram(vue.playingProgramObj);
+        [vue.programList, vue.currentProgramList, vue.playingProgramList].forEach(function (list) {
+            if (Array.isArray(list)) list.forEach(smgFixProgram);
+        });
+        if (vue.currChannelDetail) vue.currChannelDetail.copyright_image = '';
+        if (vue.currChannel) vue.currChannel.copyright_image = '';
+        // 注意：isCopyright 在站点里是 computed（play/is_shield、play/is_review 组合），
+        // 直接赋值无效，正确做法是改 programObj 本身，已由 smgFixProgram 完成。
 
-        if (vue.currChannelDetail) {
-            vue.currChannelDetail.copyright_image = "";
-        }
-        if (vue.currChannel) {
-            vue.currChannel.copyright_image = "";
-        }
-
-        // Restore live_address from channel detail (server removed it from program detail API)
-        if (vue.currChannelDetail && vue.currChannelDetail.live_address) {
-            if (!vue.programDetail) vue.programDetail = {};
-            if (!vue.programDetail.channel_info) vue.programDetail.channel_info = {};
-            if (!vue.programDetail.channel_info.live_address) {
-                vue.programDetail.channel_info.live_address = vue.currChannelDetail.live_address;
-            }
-        }
-
-        // Disable isCopyright to prevent auto-init (we control initPlayer ourselves)
-        vue.isCopyright = false;
-
-        if (typeof vue.countdown === "number") vue.countdown = 99999999;
+        if (typeof vue.countdown === 'number') vue.countdown = 99999999;
         vue.showOpenApp = false;
         vue.showFlag = false;
-        if (typeof vue.startCountdown === "function") vue.startCountdown = function() {};
+        if (typeof vue.startCountdown === 'function') vue.startCountdown = function () {};
         if (vue.liveTimer) { clearTimeout(vue.liveTimer); vue.liveTimer = null; }
 
-        if (typeof vue.pageVisibilityChange === "function") {
-            document.removeEventListener("visibilitychange", vue.pageVisibilityChange);
-            vue.pageVisibilityChange = function() {};
-            document.addEventListener("visibilitychange", vue.pageVisibilityChange);
+        // 保留可见性监听但清空处理函数：站点原本会在切到后台时暂停播放。
+        if (typeof vue.pageVisibilityChange === 'function') {
+            document.removeEventListener('visibilitychange', vue.pageVisibilityChange);
+            vue.pageVisibilityChange = function () {};
+            document.addEventListener('visibilitychange', vue.pageVisibilityChange);
         }
 
-        // Init player
-        if (!vue.player && vue.programObj && vue.programObj.id) {
-            console.log("[SMGTV] Calling initPlayer()...");
-            try { vue.initPlayer(); } catch(e) { console.error("[SMGTV] initPlayer error:", e); }
+        var now = Date.now();
+        if (!vue.player && vue.programObj && vue.programObj.id &&
+            (!vue.__smgAutoInitAt || now - vue.__smgAutoInitAt > 10000)) {
+            vue.__smgAutoInitAt = now;
+            try { vue.initPlayer(); } catch (e) { smgWarn('initPlayer 调用失败：', e && e.message); }
         }
 
-        vue.$forceUpdate();
+        if (typeof vue.$forceUpdate === 'function') vue.$forceUpdate();
         vue.__smgPatched = true;
-        console.log("[SMGTV] Patch applied!");
         return true;
     }
 
-    // --- Initial patch with enhanced retry (60s for Safari/Stay) ---
-    if (tryPatch()) {
-        console.log("[SMGTV] Patched immediately");
-    } else {
-        console.log("[SMGTV] Waiting for component...");
-        var observer = new MutationObserver(function() {
-            if (tryPatch()) observer.disconnect();
-        });
-        observer.observe(document.documentElement, { childList: true, subtree: true });
+    /* =========================================================================
+     * 16. 启动
+     * ====================================================================== */
 
-        var count = 0;
-        var timer = setInterval(function() {
-            count++;
+    if (tryPatch()) {
+        smgInfo('已接管当前页面');
+    } else {
+        var observer = null;
+        if (typeof MutationObserver === 'function' && document.documentElement) {
+            observer = new MutationObserver(function () {
+                if (tryPatch() && observer) observer.disconnect();
+            });
+            observer.observe(document.documentElement, { childList: true, subtree: true });
+        }
+        var attempts = 0;
+        var poll = setInterval(function () {
+            attempts++;
             if (tryPatch()) {
-                clearInterval(timer);
-                observer.disconnect();
-                console.log("[SMGTV] Patched after " + count + " polls");
-            } else if (count >= 120) {
-                clearInterval(timer);
-                observer.disconnect();
-                console.warn("[SMGTV] Timeout after 60s — check Console [SMGTV] logs for diagnostics");
+                clearInterval(poll);
+                if (observer) observer.disconnect();
+                smgDebug('轮询 ' + attempts + ' 次后接管成功');
+            } else if (attempts >= 120) {
+                clearInterval(poll);
+                if (observer) observer.disconnect();
+                smgWarn('等待播放器组件超时（60s），刷新页面重试');
             }
         }, 500);
     }
 
-    // ===== 5. SPA route change: re-patch when user switches channels =====
+    // SPA 路由切换（换频道 / 选节目）后重新打补丁
     var lastHref = location.href;
-    setInterval(function() {
-        // Re-hide mask
-        var mask = document.querySelector(".image-mask");
-        if (mask && mask.style.display !== "none") mask.style.display = "none";
-
-        // Detect SPA navigation
+    setInterval(function () {
+        var mask = document.querySelector('.image-mask');
+        if (mask && mask.style && mask.style.display !== 'none') mask.style.display = 'none';
         if (location.href !== lastHref) {
             lastHref = location.href;
-            console.log("[SMGTV] Route changed, re-patching in 2s...");
-            setTimeout(tryPatch, 2000);
+            setTimeout(tryPatch, 800);
         }
     }, 1000);
 
+    // 便于排查：控制台执行 SMGTV.status() 查看当前状态
+    function smgRelaunch() {
+        var vue = findVue();
+        if (!vue) return false;
+        if (vue.player) {
+            try { vue.destroyPlayer(); } catch (e) {}
+            vue.player = null;
+        }
+        vue.__smgInitKey = null;
+        return tryPatch();
+    }
+
+    window.SMGTV = {
+        version: SMG_VERSION,
+        status: function () {
+            var vue = findVue();
+            var channelId = vue ? getCurChannelId(vue) : '';
+            return {
+                version: SMG_VERSION,
+                apiVersion: smgApiVersion(),
+                uuid: smgEnsureUuid(),
+                channel: channelId || null,
+                liveToken: channelId ? (_smgTokenCache[channelId] || null) : null,
+                replaySources: Object.keys(_smgReplayCache),
+                patched: !!(vue && vue.__smgPatched)
+            };
+        },
+        refresh: smgRelaunch
+    };
+
 })();
+
+/*
+MIT License
+
+Copyright (c) 2026 roies
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
